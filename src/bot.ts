@@ -1578,7 +1578,7 @@ async function runCheckoutPipeline(ctx: any) {
         // Calculate amount accurately from Meesho paymentinfo result (Online UPI only)
         const payResult = payRes.data?.result || {};
         const resPpd = payResult.effective_total_with_ppd || payResult.effective_total || payResult.total;
-        let customerAmount = Number(resPpd || summaryTotal || s.prepaidPrice || s.price || 0);
+        const customerAmount = Number(resPpd || summaryTotal || s.prepaidPrice || s.price || 0);
 
         const bannerDiscount = payResult.price_detail_banner_info?.display_text || '';
         const discountDetails = (payResult.price_break_up || [])
@@ -1631,113 +1631,18 @@ async function runCheckoutPipeline(ctx: any) {
         // Human pause: simulating user verifying final billing & tapping Pay/Submit
         await humanDelay(2200, 3800);
 
-        // Collect distinct amount candidates from a cart/paymentinfo result (first-order accounts
-        // get a prepaid discount, so the payable amount can differ between these fields).
-        const collectAmountCandidates = (result: any, ...fallbacks: any[]): number[] => {
-            const raw = [
-                result?.effective_total_with_ppd,
-                result?.effective_total,
-                result?.effective_amount_all_payment,
-                result?.total,
-                ...fallbacks
-            ];
-            return [...new Set(raw.map(Number).filter((n) => Number.isFinite(n) && n > 0))];
-        };
-
-        // Re-sync cart after Meesho reports "Your cart has been updated" — fetch fresh
-        // payment summary + paymentinfo (upi_qr) to get the latest cart_session and amount.
-        const resyncCartForPreorder = async (): Promise<number[]> => {
-            let freshResult: any = null;
-            try {
-                const sumRes = await axios.post('https://prod.meeshoapi.com/api/9.0/cart', {
-                    context: "payment_summary",
-                    identifier: "buy_now",
-                    cart_session: cartSession,
-                    dest_pin: null,
-                    address_id: null,
-                    customerAmount: null,
-                    payment_modes: [],
-                    replaceable: false,
-                    item: null,
-                    payment_instrument: null,
-                    bank_offers: null,
-                    filter_products: null,
-                    is_self_pickup: null,
-                    self_pickup_address: null,
-                    is_emi: null,
-                    user_id: Number(acc.user_id)
-                }, { headers, timeout: 8000 });
-                if (sumRes.data?.cart_session) cartSession = sumRes.data.cart_session;
-                freshResult = sumRes.data?.result || freshResult;
-            } catch (e: any) {
-                console.log('[Preorder resync] payment_summary notice:', e.response?.status, e.response?.data || e.message);
-            }
-
-            try {
-                const freshPayRes = await axios.post('https://prod.meeshoapi.com/api/1.0/cart/paymentinfo', {
-                    ...paymentInfoPayload,
-                    cart_session: cartSession
-                }, { headers, timeout: 8000 });
-                if (freshPayRes.data?.cart_session) cartSession = freshPayRes.data.cart_session;
-                if (freshPayRes.data?.result) freshResult = freshPayRes.data.result;
-            } catch (e: any) {
-                console.log('[Preorder resync] paymentinfo notice:', e.response?.status, e.response?.data || e.message);
-            }
-
-            return collectAmountCandidates(freshResult, customerAmount);
-        };
-
-        const isCartUpdatedError = (err: any) => {
-            const text = `${err?.code || ''} ${err?.title || ''} ${err?.message || ''}`.toLowerCase();
-            return text.includes('review cart') || text.includes('cart has been updated') || text.includes('cart_updated');
-        };
-
-        const MAX_PREORDER_ATTEMPTS = 4;
-        let amountQueue: number[] = collectAmountCandidates(payResult, customerAmount)
-            .sort((a, b) => (a === customerAmount ? -1 : b === customerAmount ? 1 : 0));
         let orderRes: any = null;
-        let lastPreorderErr: any = null;
-
-        for (let attempt = 1; attempt <= MAX_PREORDER_ATTEMPTS; attempt++) {
-            const tryAmount = amountQueue.shift() ?? customerAmount;
-            preorderPayload.cart_session = cartSession;
-            preorderPayload.customer_amount = Number(tryAmount);
-
-            try {
-                orderRes = await axios.post('https://prod.meeshoapi.com/api/4.0/preorders', preorderPayload, { headers: preorderHeaders });
-            } catch (preErr: any) {
-                const body = preErr.response?.data;
-                console.log(`Preorder error (attempt ${attempt}):`, JSON.stringify(body || preErr.message));
-                const httpErr = body?.error || body;
-                if (!isCartUpdatedError(httpErr) || attempt === MAX_PREORDER_ATTEMPTS) throw preErr;
-                lastPreorderErr = httpErr;
-                orderRes = null;
-            }
-
-            if (orderRes && orderRes.data?.success !== false) {
-                customerAmount = Number(tryAmount);
-                break;
-            }
-
-            const err = orderRes?.data?.error || lastPreorderErr || {};
-            if (orderRes) console.log(`Preorder rejected (attempt ${attempt}, amount ₹${tryAmount}):`, JSON.stringify(orderRes.data).slice(0, 1500));
-
-            if (!isCartUpdatedError(err) || attempt === MAX_PREORDER_ATTEMPTS) {
-                throw new Error(`Meesho Preorder Error: ${err?.title || ''} - ${err?.message || JSON.stringify(err)}`);
-            }
-
-            // Cart changed on Meesho side (e.g. first-order prepaid discount) — re-sync and retry
-            if (attempt === 1) await updateProgress('🔄 Cart updated by Meesho, re-syncing...');
-            await humanDelay(1200, 2000);
-            const fresh = await resyncCartForPreorder();
-            // Fresh amounts first, then any untried old candidates
-            amountQueue = [...new Set([...fresh, ...amountQueue])];
-            orderRes = null;
-            lastPreorderErr = null;
+        try {
+            orderRes = await axios.post('https://prod.meeshoapi.com/api/4.0/preorders', preorderPayload, { headers: preorderHeaders });
+        } catch (preErr: any) {
+            const errMsg = JSON.stringify(preErr.response?.data || preErr.message);
+            console.log('Preorder error:', errMsg);
+            throw preErr;
         }
 
-        if (!orderRes || orderRes.data?.success === false) {
-            throw new Error('Meesho Preorder Error: Review Cart - Your cart has been updated. Please try again.');
+        if (orderRes.data?.success === false) {
+            const err = orderRes.data?.error || {};
+            throw new Error(`Meesho Preorder Error: ${err?.title || ''} - ${err?.message || JSON.stringify(err)}`);
         }
 
         const preOrderId = orderRes.data?.pre_order_id ||
