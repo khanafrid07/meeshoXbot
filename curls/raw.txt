@@ -1,0 +1,45 @@
+POST https://prod.meeshoapi.com/api/2.0/addresses?context=cart&cart_identifier=buy_now HTTP/2.0
+content-length: 258
+authorization: 32c4d8137cn9eb493a1921f203173080
+app-version: 29.9
+app-version-code: 877
+instance-id: a02afacf38294bfea8d96bae4c4f14d3
+country-iso: in
+application-id: com.meesho.supply
+app-session-id: 809e185e-e675-4759-8815-4a8ab80db591
+app-sdk-version: 32
+app-client-id: android
+shield-session-id: 4e0bb6fe9c034a0d9b686ce9199b98ee
+xo: eyJ0eXBlIjoiY29tcG9zaXRlIn0=.eyJqd3QiOiJleUpoYkdjaU9pSklVekkxTmlJc0ltaDBkSEJ6T2k4dmJXVmxjMmh2TG1OdmJTOXBjMjlmWTI5MWJuUnllVjlqYjJSbElqb2lTVTRpTENKb2RIUndjem92TDIxbFpYTm9ieTVqYjIwdmRtVnljMmx2YmlJNklqRWlMQ0owZVhBaU9pSktWMVFpZlEuZXlKbGVIQWlPakUzT1RVd09UVXhOelFzSW1oMGRIQnpPaTh2YldWbGMyaHZMbU52YlM5cGJuTjBZVzVqWlY5cFpDSTZJbUV3TW1GbVlXTm1Nemd5T1RSaVptVmhPR1E1Tm1KaFpUUmpOR1l4TkdReklpd2lhSFIwY0hNNkx5OXRaV1Z6YUc4dVkyOXRMM1Z6WlhKZmFXUWlPaUkwTkRZNU1UTTBNallpTENKcFlYUWlPakUzT1RRNU1qSXpOelI5Ll9DWldjS0F2VEt6STVxVlBNeUFpVVA2WlliT0hOTkRIbU9BRDc4Y2VpUGciLCJ4byI6IjhjMmY5YTMyY2U2MjQ0ZDI4NjA2NmEyY2NlOGZjYWRlIn0=
+app-user-id: 446913426
+u-token: KzkxODE3NDAyOTU3Mg==
+meesho-user-context: logged_in
+app-user-location: eyJsYXQiOiIyNi43MTIiLCJsb25nIjoiODIuOTc5MyIsInBpbmNvZGUiOiIyNzIxNzUiLCJjaXR5IjoiQmFzdGkiLCJhZGRyZXNzX2lkIjpudWxsfQ==
+content-type: application/json; charset=UTF-8
+user-agent: Cronet
+accept-encoding: gzip, deflate
+priority: u=1, i
+
+{"alternative_mobile":null,"pin":"272175","address_type":"Home","city":"khalilavad","name":"afrud","address_line_1":"vil nimawan","mobile":"8174029572","address_line_2":"chureb","state":"Uttar Pradesh","id":0,"landmark":"","country_id":1,"user_id":446913426}
+
+HTTP/2.0 200 
+content-type: application/json
+x-content-type-options: nosniff
+x-envoy-upstream-service-time: 42
+x-frame-options: DENY
+x-xss-protection: 0
+content-length: 339
+expires: Tue, 17 Nov 2026 13:35:34 GMT
+cache-control: max-age=0, no-cache, no-store
+pragma: no-cache
+date: Tue, 17 Nov 2026 13:35:34 GMT
+vary: Accept-Encoding
+server-timing: cdn-cache; desc=MISS
+server-timing: edge; dur=45
+server-timing: origin; dur=113
+alt-svc: h3=":443"; ma=93600
+x-cdn: akamai
+strict-transport-security: max-age=86400 ; includeSubDomains ; preload
+server-timing: ak_p; desc="1794922534760_1739478406_8102685_15800_7497_7_47_15";dur=1
+
+{"address":{"id":795824188,"userId":446913426,"name":"afrud","landmark":"","mobile":"8174029572","city":"khalilavad","state":"Uttar Pradesh","pin":"272175","created":"2026-11-17 19:05:34","address_line_1":"vil nimawan","address_line_2":"chureb","address_type":"Home","pin_serviceable":true,"estimated_delivery_date":"2026-11-23T19:05:34"}}

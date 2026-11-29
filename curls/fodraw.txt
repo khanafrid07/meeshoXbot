@@ -1,0 +1,40 @@
+POST https://prod.meeshoapi.com/api/1.0/anonymous/fod-personalisation HTTP/2.0
+app-gaid: 
+app-session-count: 1
+authorization: 32c4d8137cn9eb493a1921f203173080
+app-version: 30.0
+app-version-code: 880
+instance-id: 628b3520ea354d529a45b0cedc5d504a
+country-iso: in
+application-id: com.meesho.supply
+app-session-id: d403af65-f41f-4634-9543-85ee7661e1ce
+app-sdk-version: 32
+app-client-id: android
+shield-session-id: 
+xo: eyJ0eXBlIjoiY29tcG9zaXRlIn0=.eyJqd3QiOiJleUpoYkdjaU9pSklVekkxTmlJc0ltaDBkSEJ6T2k4dmJXVmxjMmh2TG1OdmJTOXBjMjlmWTI5MWJuUnllVjlqYjJSbElqb2lTVTRpTENKb2RIUndjem92TDIxbFpYTm9ieTVqYjIwdmRtVnljMmx2YmlJNklqRWlMQ0owZVhBaU9pSktWMVFpZlEuZXlKbGVIQWlPakU1TlRNek5qZzFPVFlzSW1oMGRIQnpPaTh2YldWbGMyaHZMbU52YlM5aGJtOXVlVzF2ZFhOZmRYTmxjbDlwWkNJNklqTmhNRGxrTURSaUxURmxPRGN0TkRrME1DMWhORFEyTFRFMVpXSTNZVEJtTnpabE1pSXNJbWgwZEhCek9pOHZiV1ZsYzJodkxtTnZiUzlwYm5OMFlXNWpaVjlwWkNJNklqWXlPR0l6TlRJd1pXRXpOVFJrTlRJNVlUUTFZakJqWldSak5XUTFNRFJoSWl3aWFXRjBJam94TnprMU5qZzROVGsyZlEuaTlMT0MwaFVMY2dzaHdVZkZjdGtkeWZ0SWlEZkhsUlMwV0JpQ0ptWTd4RSIsInhvIjoiIn0=
+meesho-user-context: anonymous
+content-type: application/json; charset=UTF-8
+content-length: 336
+accept-encoding: gzip
+user-agent: okhttp/4.9.0
+
+{"offer_bucket":"","from_language_modal":false,"brand":"Oppo","manufacturer":"Oppo","model":"Oppo A37","os_version":"12","os":"Android","carrier":"","connection_type":"WIFI","screen_dpi":280,"screen_width":720,"screen_height":1280,"apps_installed":[{"id":19,"package_name":"com.meesho.supply"}],"installer_package":"com.xunijun.app.gp"}
+
+HTTP/2.0 200 
+content-type: application/json
+x-envoy-upstream-service-time: 8
+content-length: 1545
+expires: Thu, 26 Nov 2026 10:23:23 GMT
+cache-control: max-age=0, no-cache, no-store
+pragma: no-cache
+date: Thu, 26 Nov 2026 10:23:23 GMT
+vary: Accept-Encoding
+server-timing: cdn-cache; desc=MISS
+server-timing: edge; dur=389
+server-timing: origin; dur=73
+alt-svc: h3=":443"; ma=93600
+x-cdn: akamai
+strict-transport-security: max-age=86400 ; includeSubDomains ; preload
+server-timing: ak_p; desc="1795688603118_1739478447_55345582_46151_7434_57_0_15";dur=1
+
+{"surgical_first_order_discount_v3":{"animation":{"cross_icon":"https://images.meesho.com/files/headless/Cross.lottie","fod_tag_pdp":"https://images.meesho.com/images/marketing/1739880694781.lottie","home_page":"https://images.meesho.com/images/marketing/1752660878866.lottie","top_banner_plp":"https://images.meesho.com/images/marketing/1752666688575.lottie"},"enabled":true,"offer":{"max_offer_value":120,"offer_duration":3,"offer_subtitle":"on 1st order","offer_text":"₹120 OFF","offer_title":"Upto","banner_stamp_text":"APPLIED","tag_text":"Discount Applied","tick_image_url":"https://images.meesho.com/images/marketing/1753861078590.png","full_screen_animation":{"offer_text":"₹120 OFF","offer_title":"Upto","offer_subtitle":"on 1st order"}},"daily_sunset_enabled":true,"home_page_top_banner_url":"https://images.meesho.com/images/marketing/1752478788623.png","hp_top_banner_enabled":true,"is_cart_banner_visible":false,"is_dynamic":true,"offer_bucket":120,"pdp_config":{"discount_tag_animation_enabled":true,"discount_tag_url":"https://images.meesho.com/images/marketing/1739882304812.png","full_screen_animation_enabled":true,"price_animation_enabled":true},"plp_enabled":{"discount_tag_animation_enabled":true,"discount_tag_animation_url":"https://images.meesho.com/images/marketing/1752492628187.lottie","discount_tag_url":"https://images.meesho.com/images/marketing/1739882320104.png","fod_tag":true,"price_animation_enabled":true,"top_banner":true,"top_banner_url":"https://images.meesho.com/images/marketing/1752585617452.png"}}}

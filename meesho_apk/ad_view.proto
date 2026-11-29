@@ -1,0 +1,28 @@
+syntax = "proto3";
+
+package com.meesho.data.events.ad_view.v1;
+
+import "catalog_views_report.proto";
+import "google/protobuf/any.proto";
+
+option java_outer_classname = "AdViewProto";
+
+message AdView {
+
+    // Event - Specific Properties
+
+    optional int32 id = 1;
+    optional string type = 2;
+    optional string origin = 3;
+    optional int32 slot_position = 4;
+    optional com.meesho.data.events.catalog_views_report.v1.Screens screen = 5;
+    optional string ad_type = 6;
+    optional bool unrated = 7;
+    map<string, string> catalog_tracking = 8;
+    optional string ads_metadata = 9;
+    optional int32 product_id = 10;
+    optional int32 collection_id = 11;
+    optional float catalog_rating = 12;
+
+    google.protobuf.Any headers = 13;
+}

@@ -1,0 +1,216 @@
+syntax = "proto3";
+
+import "google/protobuf/any.proto";
+import "google/protobuf/timestamp.proto";
+
+package com.meesho.data.requests.v1;
+
+option java_outer_classname = "EventsProto";
+option java_multiple_files = true;
+
+message EventsRequest {
+  repeated EventBody events = 1;
+  google.protobuf.Any headers = 2;
+}
+
+message EventBody {
+  string event_name = 1;
+  string event_id = 2;
+  int64 event_time = 3;
+  google.protobuf.Any properties = 4;
+}
+
+message Header {
+
+  // Default Properties
+
+  optional int32 app_version_code = 2;
+  optional string app_version_name = 3;
+  optional string brand = 4;
+  optional string manufacturer = 5;
+  optional string model = 6;
+  optional string os = 7;
+  optional string os_version = 8;
+  optional string lib_version = 9;
+
+  // Default Event Properties
+
+  optional bool bluetooth_enabled = 10;
+  optional string bluetooth_version = 11;
+  optional bool has_nfc = 12;
+  optional bool has_telephone = 13;
+  optional string carrier = 14;
+  optional int32 screen_dpi = 15;
+  optional int32 screen_width = 16;
+  optional int32 screen_height = 17;
+  optional bool wifi_enabled = 18;
+  optional bool google_play_services = 19;
+
+  // Memory Info
+
+  optional double app_used_heap_size = 20;
+  optional double native_heap_free_size = 21;
+  optional double available_heap = 22;
+  optional string memory_info_time = 23;
+  optional int32 heap_consumed_percent = 24;
+
+  // Memory Alloc & GC Info
+
+  optional int64 time_consumed_in_collecting_data = 25;
+  optional int64 mem_alloc = 26;
+  optional int64 mem_freed = 27;
+  optional int32 mem_gc_counts = 28;
+  optional int64 mem_gc_time = 29;
+  optional int32 mem_blocking_gc_counts = 30;
+  optional int64 mem_blocking_gc_time = 31;
+  optional int64 total_time_waiting_for_gc_to_complete = 32;
+  optional int32 pre_oom_gc_counts = 33;
+
+  // Default Memory Info
+
+  optional double app_total_heap_size = 34;
+  optional double app_max_heap_size = 35;
+  optional double native_heap_size = 36;
+  optional int32 native_heap_size_in_gb = 37;
+
+  // Super Properties
+
+  optional int32 rto_cohort_id = 38;
+  optional int32 supplier_id = 39;
+  optional int32 total_times_add_to_cart_clicked = 40;
+  optional int32 total_times_added_to_cart = 41;
+  optional int32 total_times_add_another_clicked = 42;
+  optional int32 unique_userid = 43;
+  optional int32 user_type = 44;
+  optional int32 pre_inflation_count = 45;
+  optional int32 on_trim_memory_level = 46;
+  optional int32 fcm_token_success_retry_count = 47;
+  optional int32 current_order_stage = 48;
+  optional int32 net_order_stage = 49;
+  optional int32 lqip_bucket = 50;
+  optional int32 spectrum = 51;
+  optional int64 total_startup_time = 52;
+  optional float download_speed_in_kilo_bits = 53;
+  optional bool leak_fix_v2_enabled = 54;
+  optional bool is_b2c_checkout = 55;
+  optional bool is_downloaded = 56;
+  optional bool install_is_first_launch = 57;
+  optional bool sign_up_revamp_variant = 58;
+  optional bool gamification_enabled = 59;
+  optional bool qc_enabled = 60;
+  optional bool is_lqip_enabled = 61;
+  optional bool resolution_factors = 62;
+  optional bool fcm_registered = 63;
+  optional string system_webview_version = 64;
+  optional google.protobuf.Timestamp last_app_open = 65;
+  optional string supplier_tag = 66;
+  optional string user_context = 67;
+  optional google.protobuf.Timestamp last_time_for_you_tab_clicked = 68;
+  optional google.protobuf.Timestamp last_time_collections_tab_clicked = 69;
+  optional google.protobuf.Timestamp last_time_categories_tab_clicked = 70;
+  optional google.protobuf.Timestamp last_time_mall_tab_clicked = 71;
+  optional google.protobuf.Timestamp last_time_orders_tab_clicked = 72;
+  optional google.protobuf.Timestamp last_time_mba_tab_clicked = 73;
+  optional google.protobuf.Timestamp last_time_account_tab_clicked = 74;
+  optional google.protobuf.Timestamp last_time_become_a_supplier_clicked = 75;
+  optional google.protobuf.Timestamp first_address_add_date = 76;
+  optional google.protobuf.Timestamp last_app_signup = 77;
+  optional string email = 78;
+  optional string name = 79;
+  optional string phone = 80;
+  optional google.protobuf.Timestamp last_time_visit_supplier_hub_clicked = 81;
+  optional google.protobuf.Timestamp last_time_start_selling_clicked = 82;
+  optional google.protobuf.Timestamp first_logged_app_open = 83;
+  optional google.protobuf.Timestamp first_app_open = 84;
+  optional google.protobuf.Timestamp first_time_for_you_tab_clicked = 85;
+  optional google.protobuf.Timestamp first_time_collections_tab_clicked = 86;
+  optional google.protobuf.Timestamp first_time_categories_tab_clicked = 87;
+  optional google.protobuf.Timestamp first_time_mall_tab_clicked = 88;
+  optional google.protobuf.Timestamp first_time_orders_tab_clicked = 89;
+  optional google.protobuf.Timestamp first_time_account_tab_clicked = 90;
+  optional google.protobuf.Timestamp first_time_become_a_supplier_clicked = 91;
+  optional google.protobuf.Timestamp first_time_visit_supplier_hub_clicked = 92;
+  optional google.protobuf.Timestamp first_time_start_selling_clicked = 93;
+  optional string user_language = 94;
+  optional string checkout_type = 95;
+  optional string install_source = 96;
+  optional string package_installer_source = 97;
+  optional string install_campaign = 98;
+  optional google.protobuf.Timestamp install_date = 99;
+  optional string install_referrer = 100;
+  optional string system_language = 101;
+  optional string mixpanel_distinct_id = 102;
+  optional string install_adgroup = 103;
+  optional string install_adgroup_id = 104;
+  optional string install_http_referrer = 105;
+  optional string install_campaign_id = 106;
+  optional string install_adset = 107;
+  optional string install_adset_id = 108;
+  optional string install_af_dp = 109;
+  optional string install_af_status = 110;
+  optional string install_agency = 111;
+  optional string install_retargeting_conversion_type = 112;
+  optional string google_advertising_id = 113;
+  optional string pow_distinct_id = 114;
+  optional string pow_click_page_type = 115;
+  optional string pow_click_page_title = 116;
+  optional string shield_session_id = 117;
+  optional string connection_quality = 118;
+  optional string connection_type = 119;
+  optional google.protobuf.Timestamp first_time_my_payments_viewed = 120;
+  optional double total_times_collection_clicked = 121;
+  optional double total_times_app_opened = 122;
+  optional double total_times_for_you_tab_clicked = 123;
+  optional double total_times_collections_tab_clicked = 124;
+  optional double total_times_categories_tab_clicked = 125;
+  optional double total_times_mall_tab_clicked = 126;
+  optional double total_times_orders_tab_clicked = 127;
+  optional double total_times_mba_tab_clicked = 128;
+  optional double total_times_account_tab_clicked = 129;
+  optional double total_times_become_a_supplier_clicked = 130;
+  optional double total_ratings_given = 131;
+  optional double total_times_my_payments_viewed = 132;
+  optional double total_address_added = 133;
+  optional double total_amount_add_to_cart_clicked = 134;
+  optional double total_times_delete_from_cart_used = 135;
+  optional double total_amount_deleted_from_cart = 136;
+  optional double total_amount_added_to_cart = 137;
+  optional double total_orders_cancelled = 138;
+  optional double total_value_of_orders_cancelled = 139;
+  optional double total_times_final_customer_amount_add_failed = 140;
+  optional double total_times_cart_proceed_clicked = 141;
+  optional double total_amount_add_another_clicked = 142;
+  optional double total_times_product_clicked = 143;
+  optional double total_times_catalog_opened = 144;
+  optional double total_times_image_viewed = 145;
+  optional double total_times_product_copy_used = 146;
+  optional double total_times_checked_out = 147;
+  optional double total_times_otp_submitted = 148;
+  optional double total_times_mobile_number_submit_clicked = 149;
+  optional double total_searches = 150;
+  optional double total_times_visit_supplier_hub_clicked = 151;
+  optional double total_times_start_selling_clicked = 152;
+  optional double total_fb_catalog_shares = 153;
+  optional double total_catalog_share_batches = 154;
+  optional double total_catalog_text_share_batches = 155;
+  optional double total_product_share_batches = 156;
+  optional double total_product_text_share_batches = 157;
+  optional double total_whatsapp_product_shares = 158;
+  optional double total_whatsapp_catalog_shares = 159;
+  optional double total_times_product_selected_used = 160;
+  optional double total_times_fcm_token_refreshed = 161;
+  optional double total_notifications_clicked = 162;
+  optional double anonymous_id_mod_100 = 163;
+  optional double people_anonymous_id_mod_100 = 164;
+  optional google.protobuf.Timestamp first_time_mba_tab_clicked = 165;
+  optional string session_id = 166;
+  optional string meesho_analytics_event_id = 167;
+  optional google.protobuf.Timestamp first_app_signup = 168;
+
+  optional string hardware = 169;
+  optional string primary_abi = 170;
+  optional string soc_manufacturer = 171;
+  optional string soc_model = 172;
+
+  optional bool has_af_deeplink = 173;
+}

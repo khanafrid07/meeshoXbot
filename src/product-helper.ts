@@ -7,7 +7,10 @@ export interface ProductDetails {
     variation: string;
     productTitle: string;
     price?: number | undefined;
+    prepaidPrice?: number | undefined;
     mrp?: number | undefined;
+    fodDiscount?: number | undefined;
+    fodText?: string | undefined;
     allVariations?: Array<{ id: number; name: string }> | undefined;
 }
 
@@ -17,25 +20,15 @@ export interface ProductDetails {
 export async function resolveProduct(productIdOrUrl: number | string, androidHeaders?: any): Promise<ProductDetails> {
     const input = String(productIdOrUrl).trim();
 
-    // 1. Extract short-code slug or product ID
+    // 1. Extract short-code slug (/s/p/<slug>)
     const spMatch = input.match(/\/s\/p\/([a-zA-Z0-9]+)/);
     const slug = spMatch?.[1]?.toLowerCase() || null;
 
     let productId: number | null = null;
 
-    if (/^\d{5,}$/.test(input)) {
-        productId = Number(input);
-    } else {
-        const patterns = [/\/p\/(\d+)/, /product_id=(\d+)/, /\/p\/[a-zA-Z0-9]+-(\d+)/];
-        for (const p of patterns) {
-            const m = input.match(p);
-            if (m?.[1]) { productId = Number(m[1]); break; }
-        }
-    }
-
-    // 2. Decode Meesho base-36 short slug (e.g. g4ejv7 -> 974856211)
-    if (slug && !productId) {
-        if (/^\d+$/.test(slug)) {
+    // 2. Prioritize decoding Meesho base-36 short slug (e.g. 35f2wb -> 190623623, g4ejv7 -> 974856211)
+    if (slug) {
+        if (/^\d{6,}$/.test(slug)) {
             productId = Number(slug);
         } else {
             const decoded = parseInt(slug, 36);
@@ -47,22 +40,39 @@ export async function resolveProduct(productIdOrUrl: number | string, androidHea
     }
 
     if (!productId) {
+        if (/^\d{5,}$/.test(input)) {
+            productId = Number(input);
+        } else {
+            const patterns = [/\/p\/(\d+)(?:[/?#]|$)/, /product_id=(\d+)/, /\/p\/[a-zA-Z0-9]+-(\d+)/];
+            for (const p of patterns) {
+                const m = input.match(p);
+                if (m?.[1]) { productId = Number(m[1]); break; }
+            }
+        }
+    }
+
+    if (!productId) {
         throw new Error(`Could not extract a valid Product ID from input: "${input}". Please provide a direct product link or numeric ID.`);
     }
 
-    const headers = androidHeaders || {
+    const baseHeaders = androidHeaders || {
         'authorization': '32c4d8137cn9eb493a1921f203173080',
-        'User-Agent': 'Cronet',
         'application-id': 'com.meesho.supply',
         'app-client-id': 'android',
-        'content-type': 'application/json'
+        'content-type': 'application/json; charset=UTF-8'
+    };
+    const headers: Record<string, string> = {
+        ...baseHeaders,
+        'user-agent': 'Cronet',
+        'accept-encoding': 'gzip, deflate',
+        'priority': 'u=1, i'
     };
 
     // 3. Fetch full product details using the native product static API
     try {
         console.log(`📦 Fetching product details for ID: ${productId} via native API...`);
         const apiRes = await axios.get(`https://prod.meeshoapi.com/api/3.0/product/static`, {
-            params: { id: productId, context: 'collections', ad_active: false },
+            params: { id: productId, context: 'main', ad_active: false },
             headers,
             timeout: 8000
         });
@@ -111,6 +121,37 @@ export async function resolveProduct(productIdOrUrl: number | string, androidHea
         const defaultVar = variations[0] || { id: Number(prod.variation_id || cat.variation_id || 167), name: prod.variation || cat.variation || 'Free Size' };
         let price = Number(firstSupplier?.price || prod.price?.selling_price || prod.min_price || cat.price?.selling_price || cat.selling_price || cat.min_price || 0) || undefined;
         let mrp = Number(prod.mrp || cat.mrp || cat.price?.mrp || cat.max_price || 0) || undefined;
+        let prepaidPrice: number | undefined = undefined;
+        let fodDiscount: number | undefined = undefined;
+        let fodText: string | undefined = undefined;
+
+        // Query Meesho dynamic product API for account-specific pricing
+        try {
+            const dynRes = await axios.get(`https://prod.meeshoapi.com/api/3.0/product/dynamic?id=${realId}&context=main&origin=main`, {
+                headers: { ...headers, 'x-wishlist-aggregation-required': 'false' },
+                timeout: 6000
+            });
+            const dynSupp = dynRes.data?.product?.suppliers?.[0];
+            if (dynSupp) {
+                if (dynSupp.price) price = Number(dynSupp.price);
+                if (dynSupp.prepaid_price_view?.prepaid_price) {
+                    prepaidPrice = Number(dynSupp.prepaid_price_view.prepaid_price);
+                }
+                if (dynSupp.original_price) {
+                    mrp = Number(dynSupp.original_price);
+                }
+                // Check ONLY genuine FOD promo offers (never mistake cod_unbundling prepaid discount for FOD)
+                const fodPromo = dynSupp.promo_offers?.find((p: any) =>
+                    p.name?.toLowerCase().includes('first order') || p.type === 'CART_VALUE' || p.discount_text?.toLowerCase().includes('first')
+                );
+                if (fodPromo) {
+                    fodDiscount = fodPromo.amount;
+                    fodText = fodPromo.discount_text;
+                }
+            }
+        } catch (dynErr: any) {
+            console.log(`Dynamic product API notice for ${realId}:`, dynErr.message);
+        }
 
         // If supplier was not in root, check variations or catalog products
         if (!supplierId && Array.isArray(cat.products) && cat.products[0]?.supplier_id) {
@@ -118,7 +159,7 @@ export async function resolveProduct(productIdOrUrl: number | string, androidHea
         }
 
         if (supplierId > 0) {
-            console.log(`✅ Successfully resolved via API: "${title}" | Supplier: ${supplierId} | Variant: ${defaultVar.name} (${defaultVar.id}) | Price: ₹${price}`);
+            console.log(`✅ Successfully resolved via API: "${title}" | Supplier: ${supplierId} | Variant: ${defaultVar.name} (${defaultVar.id}) | FOD Price: ₹${prepaidPrice || price}`);
             return {
                 productId: realId,
                 supplierId,
@@ -126,7 +167,10 @@ export async function resolveProduct(productIdOrUrl: number | string, androidHea
                 variation: defaultVar.name,
                 productTitle: title,
                 price,
+                prepaidPrice,
                 mrp,
+                fodDiscount,
+                fodText,
                 allVariations: variations
             };
         }

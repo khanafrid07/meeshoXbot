@@ -1,5 +1,5 @@
 import { Telegraf, Scenes, session, Markup } from 'telegraf';
-import { randomUUID } from 'crypto';
+import { randomUUID, createHash } from 'crypto';
 import axios from 'axios';
 import * as dotenv from 'dotenv';
 import * as path from 'path';
@@ -8,22 +8,52 @@ import mongoose from 'mongoose';
 
 import QRCode from 'qrcode';
 import { resolveProduct } from './product-helper.js';
+import { generateShieldSession, sendShieldAttributes } from './shield.js';
 import {
     getAllAccounts,
     getActiveAccount,
     saveAccount,
     switchActiveAccount,
     incrementAccountOrderCount,
-    isMongoConnected
+    decrementAccountOrderCount,
+    isMongoConnected,
+    unpackXo,
+    findAccount,
+    formatSessionForExport
 } from './account-manager.js';
+import {
+    requestLoginOtp,
+    verifyLoginOtp,
+    type DeviceSession
+} from './meesho-auth.js';
+import HttpsProxyAgentPkg from 'https-proxy-agent';
+const HttpsProxyAgent = (HttpsProxyAgentPkg as any).HttpsProxyAgent || HttpsProxyAgentPkg;
 import dns from "node:dns";
+import https from "node:https";
+import net from "node:net";
 dns.setDefaultResultOrder("ipv4first");
-
+if (typeof (net as any).setDefaultAutoSelectFamily === "function") {
+    (net as any).setDefaultAutoSelectFamily(false);
+}
 
 dotenv.config();
 if (!process.env.BOT_TOKEN) dotenv.config({ path: path.resolve('..', '.env') });
 const BOT_TOKEN = process.env.BOT_TOKEN || '';
 if (!BOT_TOKEN) { console.error('❌ BOT_TOKEN missing'); process.exit(1); }
+
+// Global optional outbound Proxy configuration
+const PROXY_URL = process.env.PROXY_URL || process.env.HTTPS_PROXY || process.env.HTTP_PROXY || '';
+if (PROXY_URL) {
+    try {
+        const masked = PROXY_URL.replace(/:\/\/[^:]+:[^@]+@/, '://***:***@');
+        console.log(`🌐 [Bot] Proxy active: Routing Meesho requests via ${masked}`);
+        const agent = new HttpsProxyAgent(PROXY_URL);
+        axios.defaults.httpsAgent = agent;
+        axios.defaults.proxy = false;
+    } catch (e: any) {
+        console.error('⚠️ [Bot] Failed to configure ProxyAgent:', e.message);
+    }
+}
 
 const MONGO_URI = process.env.MONGO_URI || process.env.MONGODB_URI || 'mongodb://localhost:27017/afridXmeesho';
 
@@ -37,13 +67,20 @@ if (MONGO_URI) {
 const H = (s: string | number) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 const HTML = { parse_mode: 'HTML' as const };
 
-function buildUToken(phone: string): string {
-    const clean = phone.replace(/^\++/, '').replace(/^91/, '');
+export function buildUToken(phone: string): string {
+    const clean = phone.replace(/\D/g, '').slice(-10);
+    // Real Meesho app: u-token = base64("+91" + 10digits), e.g. base64("+918174029572")
     return Buffer.from('+91' + clean).toString('base64');
 }
 
 export function parseSessionInput(text: string): any | null {
-    const trimmed = text.trim();
+    // 1. Sanitize invisible characters, non-breaking spaces (\u00A0), and mobile smart quotes
+    const sanitized = text
+        .replace(/[\u00A0\u1680\u2000-\u200B\u2028\u2029\u202F\u205F\u3000\uFEFF]/g, ' ')
+        .replace(/[“”]/g, '"')
+        .replace(/[‘’]/g, "'");
+
+    const trimmed = sanitized.trim();
     // 1. Try JSON
     if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
         try {
@@ -77,6 +114,15 @@ export function parseSessionInput(text: string): any | null {
         const sessionId = getHeader('app-session-id');
         if (sessionId) acc.app_session_id = sessionId;
 
+        const gaid = getHeader('app-gaid') || getHeader('x-gaid');
+        if (gaid) acc.gaid = gaid;
+
+        const shieldId = getHeader('shield-session-id');
+        if (shieldId) {
+            acc.shield_session_id = shieldId;
+            acc.shieldSessionId = shieldId;
+        }
+
         const uToken = getHeader('u-token');
         if (uToken) {
             acc.u_token = uToken;
@@ -108,25 +154,43 @@ async function loadSavedSession(telegramUserId?: number): Promise<any | null> {
     return null;
 }
 
-function buildHeaders(acc: any, pincode = '272175', city = 'khalilabad', addressId: number | null = null): Record<string, string> {
+const humanDelay = (minMs = 1500, maxMs = 3000) => new Promise(r => setTimeout(r, minMs + Math.random() * (maxMs - minMs)));
+
+export function buildHeaders(acc: any, pincode = '272175', city = 'khalilabad', addressId: number | null = null): Record<string, string> {
+    const unpacked = acc.xo ? unpackXo(acc.xo) : null;
     const rawPhone = String(acc.phone || acc.mobile || '').replace(/^\++/, '+');
-    const userId = String(acc.user_id || acc.userId || '');
-    const instanceId = acc.instance_id || acc.instanceId || acc.identity?.instance_id || '41f8f9039893bdfa06431ae1290fe7f1';
+    const userId = String(acc.user_id || acc.userId || unpacked?.userId || '');
+
+    // Derive deterministic unique device identifiers per account if not present
+    const seed = `meesho_dev_${userId || rawPhone || 'default'}`;
+    const defaultInstanceId = createHash('md5').update(seed).digest('hex');
+    const hash = createHash('sha256').update(seed).digest('hex');
+    const defaultGaid = `${hash.slice(0, 8)}-${hash.slice(8, 12)}-4${hash.slice(13, 16)}-8${hash.slice(17, 20)}-${hash.slice(20, 32)}`;
+
+    const instanceId = unpacked?.instanceId || acc.instance_id || acc.instanceId || acc.identity?.instance_id || defaultInstanceId;
+    const gaid = acc.gaid || acc.identity?.gaid || defaultGaid;
     const appSessionId = acc.app_session_id || acc.appSessionId || acc.identity?.app_session_id || randomUUID();
-    const shieldSessionId = acc.shield_session_id || acc.identity?.shield_session_id || (acc.instance_id ? deriveShieldSession(userId, instanceId) : '');
-    const uToken = acc.u_token || acc.uToken || buildUToken(rawPhone);
+    const raw10 = rawPhone.replace(/\D/g, '').slice(-10);
+    // Real Meesho app: u-token = base64("+91" + 10digits)
+    const uToken = raw10 ? Buffer.from('+91' + raw10).toString('base64') : (acc.u_token || acc.uToken || '');
 
-    const locJson = JSON.stringify({
-        lat: "26.712",
-        long: "82.9793",
-        pincode: pincode || "272175",
-        city: city || "khalilabad",
+    const effectiveAuth = acc.authorization || '32c4d8137cn9eb493a1921f203173080';
+    const shieldSession = acc.shield_session_id || acc.shieldSessionId || process.env.SHIELD_SESSION_ID || '';
+    const fcmToken = acc.fcm_token || acc.fcmToken || acc.identity?.fcm_token || '';
+
+    const uNum = Number(userId || 1);
+    const latJitter = ((uNum % 70) - 35) * 0.0002;
+    const lngJitter = ((uNum % 90) - 45) * 0.0002;
+    const appUserLocation = Buffer.from(JSON.stringify({
+        lat: (26.7120 + latJitter).toFixed(4),
+        long: (82.9793 + lngJitter).toFixed(4),
+        pincode: pincode || '272175',
+        city: city || 'khalilabad',
         address_id: addressId ? String(addressId) : null
-    });
-    const appUserLocation = Buffer.from(locJson).toString('base64');
+    })).toString('base64');
 
-    return {
-        'authorization': acc.authorization || '32c4d8137cn9eb493a1921f203173080',
+    const headers: Record<string, string> = {
+        'authorization': effectiveAuth,
         'xo': acc.xo,
         'app-version': '30.0',
         'app-version-code': '880',
@@ -134,38 +198,30 @@ function buildHeaders(acc: any, pincode = '272175', city = 'khalilabad', address
         'app-client-id': 'android',
         'application-id': 'com.meesho.supply',
         'instance-id': instanceId,
+        'country-iso': 'in',
         'app-session-id': appSessionId,
-        'shield-session-id': shieldSessionId,
+        'app-session-count': '3',
         'app-user-id': userId,
+        'shield-session-id': shieldSession,
         'u-token': uToken,
         'app-user-location': appUserLocation,
-        'country-iso': 'in',
         'app-iso-language-code': 'en',
         'meesho-user-context': 'logged_in',
         'content-type': 'application/json; charset=UTF-8',
-        'user-agent': 'okhttp/4.9.0',
-        'accept-encoding': 'gzip',
+        'user-agent': 'Cronet',
+        'accept-encoding': 'gzip, deflate',
         'priority': 'u=1, i'
     };
-}
 
-/**
- * Derives a stable shield session ID from user_id + instance_id.
- * This is a 32-char hex string matching Meesho Shield's expected format.
- */
-function deriveShieldSession(userId: any, instanceId: string): string {
-    const seed = String(userId || '') + (instanceId || '');
-    let h = 0x811c9dc5;
-    for (let i = 0; i < seed.length; i++) {
-        h ^= seed.charCodeAt(i);
-        h = (h * 0x01000193) >>> 0;
+    if (gaid) {
+        headers['app-gaid'] = gaid;
     }
-    // Pad with instanceId characters to reach 32 chars
-    const base = h.toString(16).padStart(8, '0');
-    const ext = (instanceId || '00000000000000000000000000000000').replace(/-/g, '').slice(0, 24);
-    return (base + ext).slice(0, 32);
-}
+    if (fcmToken) {
+        headers['app-fcm-token'] = fcmToken;
+    }
 
+    return headers;
+}
 
 async function refreshXo(acc: any): Promise<string | null> {
     const uid = Number(acc.user_id || acc.userId);
@@ -186,6 +242,7 @@ async function refreshXo(acc: any): Promise<string | null> {
             acc.xo = newXo;
             try {
                 fs.writeFileSync('src/session_active.json', JSON.stringify(acc, null, 2));
+                saveAccount(acc, acc.telegramUserId).catch(() => {});
             } catch { }
             return newXo;
         }
@@ -202,10 +259,18 @@ interface SavedAddr {
     city: string;
     pin: string;
     address_line_1: string;
+    address_line_2?: string;
+    state?: string;
     pin_serviceable?: boolean;
 }
 
 interface WizardState extends Scenes.WizardSessionData {
+    // Phone Login Wizard state
+    loginPhone?: string;
+    loginRequestId?: string;
+    loginDevice?: DeviceSession;
+
+    // Order Wizard state
     account?: any;
     productId?: number;
     variantId?: number;
@@ -213,6 +278,7 @@ interface WizardState extends Scenes.WizardSessionData {
     variationName?: string;
     productTitle?: string;
     price?: number | undefined;
+    prepaidPrice?: number | undefined;
     mrp?: number | undefined;
     savedAddresses?: SavedAddr[];
     addressId?: number;
@@ -223,7 +289,8 @@ interface WizardState extends Scenes.WizardSessionData {
     addrLine2?: string;
     addrCity?: string;
     addrState?: string;
-    paymentMethod?: 'upi' | 'cod';
+    paymentMethod?: 'upi';
+    awaitingNewPhone?: boolean;
 }
 interface BotCtx extends Scenes.WizardContext<WizardState> { }
 
@@ -246,13 +313,36 @@ async function handleProductResolution(ctx: BotCtx, input: string): Promise<any>
         ctx.scene.session.productTitle = resolved.productTitle;
         ctx.scene.session.price = resolved.price;
         ctx.scene.session.mrp = resolved.mrp;
+        ctx.scene.session.prepaidPrice = resolved.prepaidPrice;
 
         const addrs = ctx.scene.session.savedAddresses || [];
         let addrMsg = `📦 <b>Product:</b> ${H(resolved.productTitle)}\n`;
-        if (resolved.price) {
-            const discount = (resolved.mrp && resolved.mrp > resolved.price) ? resolved.mrp - resolved.price : 0;
-            addrMsg += `💰 <b>Price:</b> ₹${resolved.price}` + (discount > 0 ? ` (MRP: ₹${resolved.mrp}, Save ₹${discount})` : '') + '\n';
+
+        const isFresh = Number(acc.orderCount || 0) === 0;
+        const hasGenuineFod = Boolean(resolved.fodDiscount || resolved.fodText);
+        const onlinePrice = resolved.prepaidPrice || resolved.price || resolved.mrp;
+        const totalSaved = resolved.mrp && onlinePrice ? (resolved.mrp - Number(onlinePrice)) : 0;
+
+        if (hasGenuineFod) {
+            addrMsg += `💰 <b>🎉 FOD Discounted Price:</b> ₹${onlinePrice} (Online UPI)`;
+            if (totalSaved > 0) {
+                addrMsg += ` (MRP: ₹${resolved.mrp}, Save ₹${totalSaved})`;
+            }
+            addrMsg += '\n';
+            addrMsg += `🎁 <b>First Order Discount:</b> <code>${H(resolved.fodText || `₹${resolved.fodDiscount} OFF`)}</code>\n`;
+        } else {
+            if (onlinePrice) {
+                addrMsg += `💰 <b>Price:</b> ₹${onlinePrice} (Online UPI)`;
+            }
+            if (totalSaved > 0) {
+                addrMsg += ` (MRP: ₹${resolved.mrp}, Save ₹${totalSaved})`;
+            }
+            addrMsg += '\n';
+            if (isFresh) {
+                addrMsg += `⚠️ <b>FOD Status:</b> <i>Not applied on this product/account yet (check Indian VPN/IP or session)</i>\n`;
+            }
         }
+
         addrMsg += `🏷️ <b>Variant:</b> ${H(resolved.variation)} (ID: <code>${resolved.variationId}</code>)\n` +
             `🏬 <b>Supplier:</b> <code>${resolved.supplierId || 'Default'}</code>\n\n` +
             `🏠 <b>Step 3 — Address Selection</b>\n\n`;
@@ -274,6 +364,63 @@ async function handleProductResolution(ctx: BotCtx, input: string): Promise<any>
         await ctx.reply(`❌ <b>Product Resolution Failed:</b>\n<pre>${H(err.message || String(err))}</pre>\n\nPlease check the link or send numeric Product ID:`, HTML);
         return;
     }
+}
+
+function withCancelCheck(stepFn: (ctx: BotCtx) => Promise<any>) {
+    return async (ctx: BotCtx) => {
+        if (ctx.message && 'text' in ctx.message) {
+            const rawText = ctx.message.text || '';
+            const text = rawText
+                .replace(/[\u00A0\u1680\u2000-\u200B\u2028\u2029\u202F\u205F\u3000\uFEFF]/g, ' ')
+                .replace(/[“”]/g, '"')
+                .trim();
+
+            if (/^(\/cancel|cancel)$/i.test(text)) {
+                await ctx.scene.leave();
+                await ctx.reply('❌ <b>Order process cancelled.</b>\nTap 🛒 Order to restart.', { parse_mode: 'HTML', ...MAIN_KEYBOARD });
+                return;
+            }
+            if (text === '🛒 Order' || text === '/order') {
+                await ctx.scene.leave();
+                return sendAccountSelector(ctx, 1);
+            }
+            if (text === '📦 My Orders' || text === '/orders') {
+                await ctx.scene.leave();
+                return showMyOrders(ctx);
+            }
+            if (text === '👤 Accounts' || text === '/accounts') {
+                await ctx.scene.leave();
+                return sendAccountSelector(ctx, 1);
+            }
+            if (text === '📱 Phone Login' || text === '/login' || text === '/signup') {
+                await ctx.scene.leave();
+                return ctx.scene.enter('PHONE_LOGIN_WIZARD');
+            }
+            if (text === '➕ Add JSON') {
+                await ctx.scene.leave();
+                await ctx.reply('📋 <b>Paste Session JSON or cURL:</b>\n\nPaste the exported session JSON or cURL command of the new Meesho account here:', HTML);
+                return;
+            }
+            if (text === '📤 Export Session' || text === '/export') {
+                await ctx.scene.leave();
+                const active = await getActiveAccount(ctx.from?.id);
+                if (!active) {
+                    await ctx.reply('❌ No active account found to export.', HTML);
+                    return;
+                }
+                const cleanJson = formatSessionForExport(active);
+                await ctx.reply(
+                    `📤 <b>Meesho Auth Session Export</b>\n\n` +
+                    `📱 <b>Account:</b> <code>${H(active.phone || active.mobile || active.userId)}</code>\n` +
+                    `🆔 <b>User ID:</b> <code>${active.userId}</code>\n\n` +
+                    `<pre>${H(cleanJson)}</pre>`,
+                    HTML
+                );
+                return;
+            }
+        }
+        return stepFn(ctx);
+    };
 }
 
 const orderWizard = new Scenes.WizardScene<BotCtx>(
@@ -304,16 +451,16 @@ const orderWizard = new Scenes.WizardScene<BotCtx>(
                 ctx.scene.session.savedAddresses = [];
             }
 
-            await ctx.reply('📦 <b>Step 2 — Product Link</b>\n\nSend a Meesho product URL or numeric Product ID:', HTML);
+            await ctx.reply('📦 <b>Step 2 — Product Link</b>\n\nSend a Meesho product URL or numeric Product ID:\n\n<i>(Send /cancel anytime to cancel)</i>', HTML);
             return ctx.wizard.selectStep(2); // Jump directly to Step 2 (Product resolution)!
         }
 
-        await ctx.reply('🔑 <b>Step 1 — Login / Add Account</b>\n\nPaste your Meesho session JSON or cURL command here:', HTML);
+        await ctx.reply('🔑 <b>Step 1 — Login / Add Account</b>\n\nPaste your Meesho session JSON or cURL command here:\n\n<i>(Send /cancel anytime to cancel)</i>', HTML);
         return ctx.wizard.next(); // Go to Step 1 to wait for login input
     },
 
     // Step 1: Validate session & fetch saved addresses (only runs if no saved session)
-    async (ctx) => {
+    withCancelCheck(async (ctx) => {
         const text = ctx.text?.trim() || '';
 
         const acc = parseSessionInput(text);
@@ -346,12 +493,12 @@ const orderWizard = new Scenes.WizardScene<BotCtx>(
             ctx.scene.session.savedAddresses = [];
         }
 
-        await ctx.reply('📦 <b>Step 2 — Product Link</b>\n\nSend a Meesho product URL or numeric Product ID:', HTML);
+        await ctx.reply('📦 <b>Step 2 — Product Link</b>\n\nSend a Meesho product URL or numeric Product ID:\n\n<i>(Send /cancel anytime to cancel)</i>', HTML);
         return ctx.wizard.next(); // Advance to Step 2
-    },
+    }),
 
     // Step 2: Resolve product & address selection
-    async (ctx) => {
+    withCancelCheck(async (ctx) => {
         const input = ctx.text?.trim() || '';
         // If user wants to switch session here, handle it:
         if (input.startsWith('{') || input.includes('curl') || input.includes('-H \'xo:')) {
@@ -381,10 +528,10 @@ const orderWizard = new Scenes.WizardScene<BotCtx>(
             }
         }
         return await handleProductResolution(ctx, input);
-    },
+    }),
 
     // Step 3: Handle address choice or first field of new address
-    async (ctx) => {
+    withCancelCheck(async (ctx) => {
         const input = ctx.text?.trim() || '';
         const addrs = ctx.scene.session.savedAddresses || [];
 
@@ -398,14 +545,11 @@ const orderWizard = new Scenes.WizardScene<BotCtx>(
             ctx.scene.session.addressId = selected.id;
             ctx.scene.session.pin = selected.pin;
             ctx.scene.session.addrCity = selected.city;
+            ctx.scene.session.addrName = selected.name;
+            ctx.scene.session.addrPhone = selected.mobile;
+            ctx.scene.session.paymentMethod = 'upi';
 
-            await ctx.reply(
-                `💳 <b>Step 4 — Select Payment Method</b>\n\n` +
-                `[1] 📱 <b>Online UPI QR Code</b> (Recommended — Pay via PhonePe / GPay / Paytm)\n` +
-                `[2] 💵 <b>Cash on Delivery (COD)</b>\n\n` +
-                `Reply with <b>1</b> for Online UPI QR or <b>2</b> for COD <i>(or just press 1)</i>:`,
-                HTML
-            );
+            await sendOrderConfirmationCard(ctx);
             return ctx.wizard.selectStep(10);
         }
 
@@ -417,10 +561,10 @@ const orderWizard = new Scenes.WizardScene<BotCtx>(
         ctx.scene.session.addrName = input;
         await ctx.reply('Enter <b>10-digit Phone Number</b>:', HTML);
         return ctx.wizard.next();
-    },
+    }),
 
     // Step 4: New address phone
-    async (ctx) => {
+    withCancelCheck(async (ctx) => {
         const phone = ctx.text?.trim().replace(/^\+?91/, '') || '';
         if (!/^\d{10}$/.test(phone)) {
             await ctx.reply('❌ Enter a valid 10-digit phone number:');
@@ -429,39 +573,39 @@ const orderWizard = new Scenes.WizardScene<BotCtx>(
         ctx.scene.session.addrPhone = phone;
         await ctx.reply('Enter <b>House / Building / Line 1</b>:', HTML);
         return ctx.wizard.next();
-    },
+    }),
 
     // Step 5: New address line 1
-    async (ctx) => {
+    withCancelCheck(async (ctx) => {
         ctx.scene.session.addrLine1 = ctx.text?.trim() || '';
         await ctx.reply('Enter <b>Road / Locality / Line 2</b> (or type - to skip):', HTML);
         return ctx.wizard.next();
-    },
+    }),
 
     // Step 6: New address line 2
-    async (ctx) => {
+    withCancelCheck(async (ctx) => {
         const l2 = ctx.text?.trim() || '';
         ctx.scene.session.addrLine2 = l2 === '-' ? '' : l2;
         await ctx.reply('Enter <b>City</b>:', HTML);
         return ctx.wizard.next();
-    },
+    }),
 
     // Step 7: New address city
-    async (ctx) => {
+    withCancelCheck(async (ctx) => {
         ctx.scene.session.addrCity = ctx.text?.trim() || '';
         await ctx.reply('Enter <b>State</b> (e.g. Uttar Pradesh):', HTML);
         return ctx.wizard.next();
-    },
+    }),
 
     // Step 8: New address state
-    async (ctx) => {
+    withCancelCheck(async (ctx) => {
         ctx.scene.session.addrState = ctx.text?.trim() || '';
         await ctx.reply('Enter <b>6-digit Pincode</b>:', HTML);
         return ctx.wizard.next();
-    },
+    }),
 
     // Step 9: Pincode -> Create address & Checkout
-    async (ctx) => {
+    withCancelCheck(async (ctx) => {
         const pin = ctx.text?.trim() || '';
         if (!/^\d{6}$/.test(pin)) {
             await ctx.reply('❌ Enter a valid 6-digit pincode:');
@@ -501,34 +645,138 @@ const orderWizard = new Scenes.WizardScene<BotCtx>(
             if (!addrId) throw new Error('Address ID missing in response');
 
             ctx.scene.session.addressId = addrId;
+            ctx.scene.session.paymentMethod = 'upi';
             await ctx.reply(`✅ Address created! ID: <code>${addrId}</code>`, HTML);
-            await ctx.reply(
-                `💳 <b>Step 4 — Select Payment Method</b>\n\n` +
-                `[1] 📱 <b>Online UPI QR Code</b> (Recommended — Pay via PhonePe / GPay / Paytm)\n` +
-                `[2] 💵 <b>Cash on Delivery (COD)</b>\n\n` +
-                `Reply with <b>1</b> for Online UPI QR or <b>2</b> for COD <i>(or just press 1)</i>:`,
-                HTML
-            );
+            await sendOrderConfirmationCard(ctx);
             return ctx.wizard.selectStep(10);
         } catch (err: any) {
             const errData = err.response?.data || err.message;
             await ctx.reply(`❌ <b>Address Creation Failed:</b>\n<pre>${H(JSON.stringify(errData, null, 2))}</pre>`, HTML);
             return ctx.scene.leave();
         }
-    },
+    }),
 
-    // Step 10: Payment selection & trigger checkout
-    async (ctx) => {
-        const input = (ctx.text?.trim() || '').toLowerCase();
-        if (input === '2' || input === 'cod' || input.includes('cash')) {
-            ctx.scene.session.paymentMethod = 'cod';
-        } else {
-            // Default to online UPI QR
-            ctx.scene.session.paymentMethod = 'upi';
+    // Step 10: Confirmation or payment selection & trigger checkout
+    withCancelCheck(async (ctx) => {
+        const text = ctx.text?.trim() || '';
+
+        // If user tapped [Change number]
+        if (ctx.scene.session.awaitingNewPhone) {
+            const raw = text.replace(/^\+?91/, '').replace(/\D/g, '');
+            if (!/^\d{10}$/.test(raw)) {
+                await ctx.reply('❌ <b>Invalid Number:</b> Please enter a valid 10-digit mobile number:', HTML);
+                return;
+            }
+
+            ctx.scene.session.awaitingNewPhone = false;
+            ctx.scene.session.addrPhone = raw;
+
+            const acc = ctx.scene.session.account;
+            const headers = buildHeaders(acc, ctx.scene.session.pin, ctx.scene.session.addrCity);
+            const addrObj = ctx.scene.session.savedAddresses?.find((a: any) => a.id === ctx.scene.session.addressId);
+
+            try {
+                await ctx.reply('⏳ <i>Updating delivery contact number on Meesho address...</i>', HTML);
+                const addrPayload = {
+                    alternative_mobile: null,
+                    pin: ctx.scene.session.pin || addrObj?.pin || '272175',
+                    address_type: "Home",
+                    city: ctx.scene.session.addrCity || addrObj?.city || 'khalilabad',
+                    name: ctx.scene.session.addrName || addrObj?.name || 'Customer',
+                    address_line_1: ctx.scene.session.addrLine1 || addrObj?.address_line_1 || (addrObj as any)?.line_1 || 'Main Market',
+                    address_line_2: ctx.scene.session.addrLine2 || addrObj?.address_line_2 || (addrObj as any)?.line_2 || '',
+                    mobile: raw,
+                    state: ctx.scene.session.addrState || addrObj?.state || (addrObj as any)?.state || 'Uttar Pradesh',
+                    id: 0,
+                    landmark: '',
+                    country_id: 1,
+                    user_id: Number(acc.user_id)
+                };
+
+                const addrRes = await axios.post(
+                    'https://prod.meeshoapi.com/api/2.0/addresses?context=cart&cart_identifier=buy_now',
+                    addrPayload,
+                    { headers }
+                );
+
+                const newAddrId = addrRes.data?.id || addrRes.data?.address?.id || addrRes.data?.data?.id;
+                if (newAddrId) {
+                    ctx.scene.session.addressId = newAddrId;
+                }
+                await ctx.reply(`✅ <b>Delivery number updated to:</b> <code>+91${raw}</code>`, HTML);
+            } catch (err: any) {
+                console.log('Address phone update error:', err.response?.data || err.message);
+                await ctx.reply(`✅ <b>Delivery number updated locally:</b> <code>+91${raw}</code>`, HTML);
+            }
+
+            await sendOrderConfirmationCard(ctx);
+            return;
         }
+
+        ctx.scene.session.paymentMethod = 'upi';
         return await runCheckoutPipeline(ctx);
-    }
+    })
 );
+
+async function sendOrderConfirmationCard(ctx: any) {
+    const s = ctx.scene.session;
+    const acc = s.account || {};
+    const accMasked = acc.phone ? acc.phone.replace(/^\+91|^91|\+/, '').slice(-6) : String(acc.userId || acc.user_id || '').slice(-6);
+
+    const addrObj = s.savedAddresses?.find((a: any) => a.id === s.addressId);
+    const addrName = s.addrName || addrObj?.name || 'Customer';
+    const addrCity = s.addrCity || addrObj?.city || '';
+    const pin = s.pin || addrObj?.pin || '';
+    const orderPhone = s.addrPhone || addrObj?.mobile || acc.phone || acc.mobile || '';
+
+    const onlinePrice = s.prepaidPrice || (s.price ? Math.max(1, s.price - 20) : (s.mrp || 0));
+
+    const text = `📋 <b>Confirm your order</b>\n\n` +
+        `👤 <b>Account:</b> ${H(accMasked)} (selected)\n` +
+        `📍 <b>Address:</b> ${H(addrName)}, ${H(addrCity)} ${H(pin)}\n` +
+        `📞 <b>Order number:</b> +${H(String(orderPhone).replace(/^\++/, ''))}\n` +
+        `💳 <b>Payment:</b> 📱 Online UPI\n\n` +
+        `🛍️ <b>Cart (1 products — one order):</b>\n` +
+        `1. ${H(s.productTitle || ('Product ' + s.productId))} × 1\n` +
+        (s.price ? `— ₹${onlinePrice} (Online UPI)\n` : '');
+
+    const buttons = [
+        [{ text: '✅ Confirm & Order', callback_data: 'confirm_order_now' }],
+        [{ text: '📞 Change number', callback_data: 'change_order_number' }],
+        [{ text: '❌ Cancel', callback_data: 'cancel_wizard' }]
+    ];
+
+    await ctx.reply(text, {
+        parse_mode: 'HTML',
+        reply_markup: { inline_keyboard: buttons }
+    });
+}
+
+orderWizard.action('confirm_order_now', async (ctx) => {
+    await ctx.answerCbQuery('Starting order...');
+    try {
+        await ctx.editMessageReplyMarkup({ inline_keyboard: [] });
+    } catch { }
+    return await runCheckoutPipeline(ctx);
+});
+
+orderWizard.action('change_order_number', async (ctx) => {
+    ctx.scene.session.awaitingNewPhone = true;
+    await ctx.answerCbQuery();
+    await ctx.reply(
+        '📞 <b>Delivery Phone Number:</b>\n\nEnter new 10-digit mobile number (e.g. <code>9876543210</code>):\n<i>(Delivery boy will contact this number upon arrival)</i>\n\nSend /cancel to go back.',
+        HTML
+    );
+});
+
+orderWizard.action('cancel_wizard', async (ctx) => {
+    await ctx.answerCbQuery('Order cancelled');
+    await ctx.scene.leave();
+    try {
+        await ctx.deleteMessage();
+    } catch { }
+    await ctx.reply('❌ <b>Order process cancelled.</b>\nTap 🛒 Order to restart.', { parse_mode: 'HTML', ...MAIN_KEYBOARD });
+});
 
 function saveOrder(order: any) {
     try {
@@ -539,12 +787,26 @@ function saveOrder(order: any) {
         }
         orders.unshift(order);
         fs.writeFileSync('orders.json', JSON.stringify(orders, null, 2));
-
-        if (order.accountUserId) {
-            incrementAccountOrderCount(Number(order.accountUserId)).catch(() => { });
-        }
     } catch (e: any) {
         console.error('Failed to save order to orders.json:', e.message);
+    }
+}
+
+function updateOrderStatus(orderNum: string, status: string) {
+    try {
+        if (fs.existsSync('orders.json')) {
+            const raw = fs.readFileSync('orders.json', 'utf8');
+            let orders = JSON.parse(raw);
+            orders = orders.map((o: any) => {
+                if (String(o.orderNum) === String(orderNum)) {
+                    return { ...o, status };
+                }
+                return o;
+            });
+            fs.writeFileSync('orders.json', JSON.stringify(orders, null, 2));
+        }
+    } catch (e: any) {
+        console.error('Failed to update order status in orders.json:', e.message);
     }
 }
 
@@ -557,10 +819,288 @@ interface ActivePaymentSession {
     pollInterval?: NodeJS.Timeout;
     chatId?: number;
     customerAmount: number;
+    preOrderId?: number | string;
+    statusMsgId?: number;
+    progressLines?: string[];
 }
 const activePayments = new Map<string, ActivePaymentSession>();
 
-// ─── Automated Checkout Pipeline ──────────────────────────────────────────────
+async function handlePaymentSuccess(
+    orderNum: string,
+    sess: ActivePaymentSession,
+    ctxOrTelegram: { reply: (msg: string, extra?: any) => Promise<any>; telegram?: any; chat?: any }
+) {
+    if (sess.pollInterval) {
+        clearInterval(sess.pollInterval);
+    }
+    activePayments.delete(orderNum);
+
+    let estDelivery = "";
+    let orderStatusMsg = "We have received your order";
+
+    console.log(`[PaymentSuccess] Payment verified via Juspay for order ${orderNum}. Syncing order confirmation with Meesho OMS...`);
+
+    // 1. Post-payment OMS confirmation & order details sync (matches curls/orderno.txt & curls/orderdetail.txt)
+    try {
+        const orderConfirmRes = await axios.post('https://prod.meeshoapi.com/api/3.0/order', {
+            pre_order_id: sess.preOrderId ?? -1,
+            is_selling_to_customer: false,
+            order_num: orderNum,
+            cart_session: sess.cartSession || '',
+            user_id: Number(sess.userId)
+        }, { headers: sess.headers, timeout: 8000 });
+        estDelivery = orderConfirmRes.data?.orders?.[0]?.delivery_details?.estimated_delivery_date || estDelivery;
+        orderStatusMsg = orderConfirmRes.data?.order_status_message || orderConfirmRes.data?.message || orderStatusMsg;
+    } catch (e: any) {
+        console.log('[PaymentSuccess] POST /api/3.0/order notice:', e.response?.status, e.response?.data || e.message);
+    }
+
+    try {
+        const detRes = await axios.post('https://prod.meeshoapi.com/api/3.0/user/order-details', {
+            order_num: orderNum,
+            sub_order_num: `${orderNum}_1`,
+            user_id: Number(sess.userId)
+        }, { headers: sess.headers, timeout: 8000 });
+        estDelivery = detRes.data?.order?.delivery_details?.estimated_delivery_date || detRes.data?.delivery_details?.estimated_delivery_date || estDelivery;
+        orderStatusMsg = detRes.data?.order?.order_status_message || detRes.data?.order_status_message || orderStatusMsg;
+    } catch (e: any) {
+        console.log('[PaymentSuccess] POST /api/3.0/user/order-details notice:', e.response?.status, e.response?.data || e.message);
+    }
+
+    // 2. Update orders.json
+    updateOrderStatus(orderNum, 'CONFIRMED_ONLINE_PAID');
+
+    // 3. Increment account order count
+    if (sess.userId) {
+        incrementAccountOrderCount(Number(sess.userId)).catch(() => { });
+    }
+
+    // 4. Update the live checkout progress message if active
+    if (sess.statusMsgId && sess.chatId && sess.progressLines) {
+        try {
+            sess.progressLines.push('✅ <b>Payment Successful</b>');
+            sess.progressLines.push('📦 <b>Order ordered successfully!</b>');
+            const tg = (ctxOrTelegram as any).telegram || bot.telegram;
+            await tg.editMessageText(sess.chatId, sess.statusMsgId, undefined, sess.progressLines.join('\n'), HTML);
+        } catch { }
+    }
+
+    // 5. Notify user with confirmed order message
+    await ctxOrTelegram.reply(
+        `✅ <b>Payment Successful!</b>\n\n` +
+        `🎉 <b>Order #${orderNum} Confirmed on Meesho!</b>\n` +
+        `💰 <b>Amount Paid:</b> ₹${sess.customerAmount}\n` +
+        (estDelivery ? `🚚 <b>Estimated Delivery:</b> ${H(estDelivery)}\n` : '') +
+        `📦 <b>Status:</b> ${H(orderStatusMsg)}\n\n` +
+        `<i>Order ordered successfully! You can track this in your Meesho app under "My Orders".</i>`,
+        {
+            ...HTML,
+            reply_markup: {
+                inline_keyboard: [
+                    [
+                        { text: '📤 Export Meesho Auth Session', callback_data: `export_order_session:${orderNum}` },
+                        { text: '❌ Cancel Order', callback_data: `cancel_order:${orderNum}` }
+                    ]
+                ]
+            }
+        }
+    );
+}
+
+async function cancelMeeshoOrder(ctx: any, orderNum: string): Promise<void> {
+    if (!orderNum) return;
+
+    // 1. Check in-memory active payments
+    let sess = activePayments.get(orderNum);
+    if (sess) {
+        if (sess.pollInterval) {
+            clearInterval(sess.pollInterval);
+        }
+        activePayments.delete(orderNum);
+    }
+
+    // 2. Look up in orders.json
+    let savedOrder: any = null;
+    try {
+        if (fs.existsSync('orders.json')) {
+            const raw = fs.readFileSync('orders.json', 'utf8');
+            const orders = JSON.parse(raw);
+            savedOrder = orders.find((o: any) => String(o.orderNum) === String(orderNum));
+        }
+    } catch { }
+
+    // Check if order is already cancelled
+    if (savedOrder?.status === 'CANCELLED_BY_USER' || savedOrder?.status === 'CANCELLED') {
+        try {
+            await ctx.answerCbQuery('Order is already cancelled');
+        } catch { }
+        await ctx.reply(`ℹ️ <b>Order #${orderNum} is already cancelled.</b>`, HTML);
+        try {
+            await ctx.editMessageReplyMarkup({ inline_keyboard: [] });
+        } catch { }
+        return;
+    }
+
+    try {
+        await ctx.answerCbQuery('Cancelling order on Meesho...');
+    } catch { }
+
+    // 3. Reconstruct session headers & credentials if not in memory
+    const telegramUserId = ctx.from?.id;
+    let acc: any = null;
+    if (!sess) {
+        try {
+            const accounts = await getAllAccounts(telegramUserId);
+            if (savedOrder?.accountUserId) {
+                acc = accounts.find((a: any) => Number(a.userId) === Number(savedOrder.accountUserId));
+            }
+            if (!acc) {
+                acc = await getActiveAccount(telegramUserId);
+            }
+            if (acc) {
+                const headers = buildHeaders(acc, savedOrder?.pin || '272175', savedOrder?.city || 'khalilabad', savedOrder?.addressId);
+                sess = {
+                    orderNum: String(orderNum),
+                    transactionId: savedOrder?.juspayOrderId || '',
+                    cartSession: savedOrder?.cartSession || '',
+                    userId: Number(acc.user_id || acc.userId),
+                    headers,
+                    customerAmount: savedOrder?.amount || 0
+                };
+            }
+        } catch (e: any) {
+            console.error('Failed to reconstruct account headers for cancellation:', e.message);
+        }
+    }
+
+    // 4. Send cancellation/failure calls to Meesho
+    if (sess) {
+        const cartSession = sess.cartSession || savedOrder?.cartSession || '';
+        const preOrderId = savedOrder?.preOrderId || -1;
+
+        // A. Report failure to Meesho preorder backend: POST /api/2.0/order/failure
+        try {
+            console.log(`Sending /api/2.0/order/failure for order ${orderNum}...`);
+            await axios.post('https://prod.meeshoapi.com/api/2.0/order/failure', {
+                pre_order_id: preOrderId,
+                order_num: orderNum,
+                cart_session: cartSession,
+                user_id: sess.userId
+            }, { headers: sess.headers, timeout: 8000 });
+            console.log(`✅ Order failure reported to Meesho for ${orderNum}`);
+        } catch (failErr: any) {
+            console.log('Order failure call notice:', failErr.response?.data || failErr.message);
+        }
+
+        // B. Report payment status update: POST /api/1.0/preorders/payments/status
+        try {
+            await axios.post('https://prod.meeshoapi.com/api/1.0/preorders/payments/status', {
+                pre_order_id: preOrderId,
+                is_selling_to_customer: false,
+                order_num: orderNum,
+                retry_in_sec: 0,
+                status: 'FAILED',
+                payment_status: 'FAILED',
+                cart_session: cartSession,
+                user_id: sess.userId
+            }, { headers: sess.headers, timeout: 8000 });
+        } catch { }
+
+        // C. If order was confirmed (COD or paid), attempt OMS cancel endpoint
+        if (savedOrder?.status === 'CONFIRMED_COD' || savedOrder?.status === 'CONFIRMED_ONLINE_PAID') {
+            try {
+                console.log(`Attempting OMS cancel for confirmed order ${orderNum}...`);
+                await axios.post('https://prod.meeshoapi.com/api/2.0/order/cancel', {
+                    order_num: orderNum,
+                    reason: 'Order placed by mistake',
+                    reason_id: 1,
+                    user_id: sess.userId
+                }, { headers: sess.headers, timeout: 8000 });
+            } catch (omsErr: any) {
+                console.log('Meesho OMS cancel notice:', omsErr.response?.data || omsErr.message);
+            }
+        }
+    }
+
+    // 5. Update orders.json record
+    updateOrderStatus(orderNum, 'CANCELLED_BY_USER');
+
+    // 6. Decrement account order count if it was previously confirmed
+    const uid = sess?.userId || savedOrder?.accountUserId;
+    if (uid && (savedOrder?.status === 'CONFIRMED_COD' || savedOrder?.status === 'CONFIRMED_ONLINE_PAID')) {
+        await decrementAccountOrderCount(Number(uid)).catch(() => { });
+    }
+
+    // 7. Remove inline keyboard from previous message if triggered via button
+    try {
+        await ctx.editMessageReplyMarkup({ inline_keyboard: [] });
+    } catch { }
+
+    await ctx.reply(
+        `❌ <b>Order #${orderNum} Cancelled!</b>\n\n` +
+        `The order request has been terminated on Meesho.\n` +
+        `Tap 🛒 Order anytime to start a new order.`,
+        { parse_mode: 'HTML', ...MAIN_KEYBOARD }
+    );
+}
+
+// ─── Automated Checkout Pipeline (UPI Online Only) ───────────────────────────
+function extractUpiPaymentParams(data: any): { transactionId: string; intentUrl: string } {
+    let transactionId = '';
+    let intentUrl = '';
+
+    const parseMaybeJson = (val: any) => {
+        if (typeof val === 'string') {
+            try { return JSON.parse(val); } catch { return val; }
+        }
+        return val;
+    };
+
+    const findUpiDeep = (obj: any, depth = 0): string => {
+        if (!obj || depth > 8) return '';
+        if (typeof obj === 'string') {
+            const m = obj.match(/upi:\/\/pay\?[^\s"']+/i);
+            return m ? m[0] : (obj.startsWith('upi://') ? obj : '');
+        }
+        if (Array.isArray(obj)) {
+            for (const item of obj) {
+                const found = findUpiDeep(item, depth + 1);
+                if (found) return found;
+            }
+            return '';
+        }
+        if (typeof obj === 'object') {
+            for (const k of Object.keys(obj)) {
+                const found = findUpiDeep(obj[k], depth + 1);
+                if (found) return found;
+            }
+        }
+        return '';
+    };
+
+    for (const rawBlock of [data?.qr_transaction_params, data?.transaction_params, data]) {
+        const blk = parseMaybeJson(rawBlock);
+        if (!blk || typeof blk !== 'object') continue;
+        transactionId = transactionId || blk?.transaction_id || blk?.payload?.transaction_id || blk?.order_id || blk?.payload?.order_id || '';
+        intentUrl = intentUrl ||
+            blk?.payload?.payment_details?.data?.upi?.intent_url ||
+            blk?.payload?.payment_details?.data?.qr_intent_url ||
+            blk?.payload?.upi?.intent_url ||
+            blk?.payload?.qr_intent_url ||
+            blk?.payload?.intent_url ||
+            blk?.payment_details?.data?.upi?.intent_url ||
+            blk?.payment_details?.data?.qr_intent_url ||
+            blk?.qr_intent_url ||
+            blk?.intent_url ||
+            blk?.upi_intent_url ||
+            '';
+        if (!intentUrl) {
+            intentUrl = findUpiDeep(blk);
+        }
+    }
+    return { transactionId: String(transactionId || ''), intentUrl: String(intentUrl || '') };
+}
+
 async function runCheckoutPipeline(ctx: any) {
     const s = ctx.scene.session;
     const acc = s.account;
@@ -568,14 +1108,53 @@ async function runCheckoutPipeline(ctx: any) {
         acc.user_id = Number(acc.user_id || acc.userId);
         acc.userId = acc.user_id;
         acc.phone = String(acc.phone || acc.mobile || acc.user_id).replace(/^\++/, '+');
-        acc.instance_id = acc.instance_id || acc.instanceId || '41f8f9039893bdfa06431ae1290fe7f1';
-        acc.app_session_id = acc.app_session_id || acc.appSessionId || '3ba68a88-09ae-42a0-a64e-968b01fac852';
     }
-    let headers = buildHeaders(acc, s.pin || '272175', s.addrCity || 'khalilabad');
+    let headers = buildHeaders(acc, s.pin || '272175', s.addrCity || 'khalilabad', s.addressId || null);
     let currentStepName = 'Cart Add';
 
+    const accMasked = acc.phone ? acc.phone.replace(/^\+91|^91|\+/, '').slice(-6) : String(acc.user_id).slice(-6);
+
+    let progressLines: string[] = [
+        `🚀 <b>Order starting — 📱 Online UPI</b>\n`,
+        `👤 <b>Account · ${H(accMasked)}</b>`,
+        `🚀 Order started...`
+    ];
+
+    let statusMsg: any = null;
     try {
-        await ctx.reply('🛒 <b>[2/5]</b> Adding item to cart...', HTML);
+        statusMsg = await ctx.reply(progressLines.join('\n'), HTML);
+    } catch { }
+
+    const updateProgress = async (newLine: string) => {
+        progressLines.push(newLine);
+        if (statusMsg && ctx.chat?.id) {
+            try {
+                await ctx.telegram.editMessageText(ctx.chat.id, statusMsg.message_id, undefined, progressLines.join('\n'), HTML);
+            } catch { }
+        }
+    };
+
+    try {
+        // Step 0: Authentic Configs, FCM & Logged-in FOD Handshake
+        try {
+            if (headers['app-fcm-token']) {
+                await axios.post('https://prod.meeshoapi.com/api/1.0/user/fcm/refresh', {
+                    token: headers['app-fcm-token'],
+                    user_id: Number(acc.user_id)
+                }, { headers, timeout: 5000 }).catch(() => {});
+            }
+            await axios.get('https://prod.meeshoapi.com/api/1.0/configs/user', { headers, timeout: 5000 });
+            await axios.post('https://prod.meeshoapi.com/api/1.0/fod-personalisation', {
+                offer_bucket: '',
+                from_language_modal: false,
+                installer_package: 'com.android.vending',
+                user_id: Number(acc.user_id)
+            }, { headers, timeout: 6000 });
+            await axios.post('https://prod.meeshoapi.com/api/1.0/home-page/fetch', {}, { headers, timeout: 5000 });
+        } catch { }
+
+        // Natural human delay before adding to cart
+        await humanDelay(1500, 2500);
 
         const priceTypes = ["basic_return_price", "premium_return_price", "all_return_price", null];
         let cartAdded = false;
@@ -639,7 +1218,7 @@ async function runCheckoutPipeline(ctx: any) {
                 if (e.response?.status === 401 && acc.ox) {
                     const refreshed = await refreshXo(acc);
                     if (refreshed) {
-                        headers = buildHeaders(acc, s.pin || '272175', s.addrCity || 'khalilabad');
+                        headers = buildHeaders(acc, s.pin || '272175', s.addrCity || 'khalilabad', s.addressId || null);
                         try {
                             const cartRes = await axios.post('https://prod.meeshoapi.com/api/1.0/cart/add', cartAddPayload, { headers });
                             if (cartRes.data?.success === false) {
@@ -675,11 +1254,67 @@ async function runCheckoutPipeline(ctx: any) {
             throw new Error(`Cart Add Failed: ${errMsg}`);
         }
 
-        headers = buildHeaders(acc, s.pin || '272175', s.addrCity || 'khalilabad', s.addressId);
+        await updateProgress('🛒 Cart ready');
+        headers = buildHeaders(acc, s.pin || '272175', s.addrCity || 'khalilabad', s.addressId || null);
+
+        // 1b. Initial Cart Review (/api/9.0/cart) + Wallet + Payment Options (matches real app capture after cart/add)
+        try {
+            const initRevRes = await axios.post('https://prod.meeshoapi.com/api/9.0/cart', {
+                context: "review",
+                identifier: "buy_now",
+                cart_session: cartSession,
+                dest_pin: null,
+                address_id: null,
+                customerAmount: null,
+                payment_modes: null,
+                replaceable: null,
+                item: null,
+                payment_instrument: null,
+                bank_offers: null,
+                filter_products: true,
+                is_self_pickup: null,
+                self_pickup_address: null,
+                is_emi: null,
+                user_id: Number(acc.user_id)
+            }, { headers, timeout: 8000 });
+            if (initRevRes.data?.cart_session) cartSession = initRevRes.data.cart_session;
+        } catch (revInitErr: any) {
+            console.log('Initial /api/9.0/cart (review) notice:', revInitErr.response?.status, revInitErr.response?.data || revInitErr.message);
+        }
+
+        try {
+            await axios.post('https://prod.meeshoapi.com/api/v1/wallet/list', {
+                user_id: Number(acc.user_id)
+            }, { headers, timeout: 6000 });
+        } catch (wErr: any) {
+            console.log('Wallet list notice:', wErr.response?.status, wErr.response?.data || wErr.message);
+        }
+
+        try {
+            const smsId = `l:m_${acc.user_id}:bn_${randomUUID()}`;
+            const optRes = await axios.post('https://prod.meeshoapi.com/api/v1/list/payment-options', {
+                payment_identifier: 'checkout',
+                checkout_identifier: 'buy_now',
+                cart_session: cartSession,
+                sms_id: smsId,
+                order_total: 0,
+                available_upi_apps: [],
+                skip_bnpl_eligibility: true,
+                user_id: Number(acc.user_id)
+            }, {
+                headers: { ...headers, 'line-of-business': 'MEESHO_MARKETPLACE' },
+                timeout: 8000
+            });
+            if (optRes.data?.cart_session) cartSession = optRes.data.cart_session;
+        } catch (optErr: any) {
+            console.log('Payment options notice:', optErr.response?.status, optErr.response?.data || optErr.message);
+        }
+
+        // Human pause: simulating navigation to address selection screen
+        await humanDelay(1800, 3000);
 
         // 2. Select Address Delivery Location
         currentStepName = 'POST /api/1.0/user/delivery-location';
-        await ctx.reply('📍 <b>[3/5]</b> Binding delivery address to cart...', HTML);
         try {
             await axios.post('https://prod.meeshoapi.com/api/1.0/user/delivery-location', {
                 pincode: s.pin || "272175",
@@ -690,7 +1325,9 @@ async function runCheckoutPipeline(ctx: any) {
             console.log('User delivery-location notice:', e.response?.data || e.message);
         }
 
-        // 3. Cart Location (Binds address into cart session)[cite: 24]
+        await humanDelay(1200, 2200);
+
+        // 3. Cart Location (Binds address into cart session)
         currentStepName = 'POST /api/1.0/cart/location';
         const cartLocationPayload = {
             context: "review",
@@ -717,78 +1354,202 @@ async function runCheckoutPipeline(ctx: any) {
         }
         if (locRes.data?.cart_session) cartSession = locRes.data.cart_session;
 
-        // 4. Cart Review (/api/9.0/cart)
-        currentStepName = 'POST /api/9.0/cart (Review)';
-        const reviewPayload = {
-            context: "review",
-            identifier: "buy_now",
-            cart_session: cartSession,
-            dest_pin: s.pin || "272175",
-            address_id: Number(s.addressId),
-            customerAmount: null,
-            payment_modes: null,
-            replaceable: null,
-            item: null,
-            payment_instrument: null,
-            bank_offers: null,
-            filter_products: true,
-            is_self_pickup: null,
-            self_pickup_address: null,
-            is_emi: null,
-            user_id: Number(acc.user_id)
-        };
-        try {
-            const revRes = await axios.post('https://prod.meeshoapi.com/api/9.0/cart', reviewPayload, { headers });
-            if (revRes.data?.cart_session) cartSession = revRes.data.cart_session;
-        } catch (e: any) {
-            console.log('Cart review notice:', e.response?.data || e.message);
-        }
+        await updateProgress('📍 Address applied');
 
-        // 4b. Payment Options (/api/v1/list/payment-options) - Required by Android App flow
+        // Human pause: simulating checkout summary -> payment screen transition
+        await humanDelay(1600, 2800);
+
+        // 4. Payment Summary Cart (/api/9.0/cart context=payment_summary)
+        currentStepName = 'POST /api/9.0/cart (Payment Summary)';
+        let summaryTotal = Number(s.prepaidPrice || s.price || 0);
         try {
-            const smsId = `l:m_${acc.user_id}:bn_${Date.now()}`;
-            const optRes = await axios.post('https://prod.meeshoapi.com/api/v1/list/payment-options', {
-                payment_identifier: 'checkout',
-                checkout_identifier: 'buy_now',
+            const sumRes = await axios.post('https://prod.meeshoapi.com/api/9.0/cart', {
+                context: "payment_summary",
+                identifier: "buy_now",
                 cart_session: cartSession,
-                sms_id: smsId,
-                order_total: 0,
-                available_upi_apps: [],
-                skip_bnpl_eligibility: false,
+                dest_pin: null,
+                address_id: null,
+                customerAmount: null,
+                payment_modes: [],
+                replaceable: false,
+                item: null,
+                payment_instrument: null,
+                bank_offers: null,
+                filter_products: null,
+                is_self_pickup: null,
+                self_pickup_address: null,
+                is_emi: null,
                 user_id: Number(acc.user_id)
-            }, {
-                headers: { ...headers, 'line-of-business': 'MEESHO_MARKETPLACE' }
-            });
-            if (optRes.data?.cart_session) cartSession = optRes.data.cart_session;
-        } catch (optErr: any) {
-            console.log('Payment options notice:', optErr.response?.data || optErr.message);
+            }, { headers, timeout: 8000 });
+            if (sumRes.data?.cart_session) cartSession = sumRes.data.cart_session;
+            const sumTotal = sumRes.data?.result?.effective_total_with_ppd || sumRes.data?.result?.effective_total || sumRes.data?.result?.total;
+            if (sumTotal) summaryTotal = Number(sumTotal);
+        } catch (sumErr: any) {
+            console.log('Payment summary /api/9.0/cart notice:', sumErr.response?.status, sumErr.response?.data || sumErr.message);
         }
 
-        // 5. Payment Info
+        // 4b. User details update for cart session
+        currentStepName = 'POST /api/1.0/payments/user-details';
+        try {
+            const udPayload = {
+                actions: ["updateOrder"],
+                identifier: "buy_now",
+                is_headless_enabled: true,
+                cart_session: cartSession,
+                user_id: Number(acc.user_id)
+            };
+            const udRes = await axios.post('https://prod.meeshoapi.com/api/1.0/payments/user-details', udPayload, { headers });
+            if (udRes.data?.cart_session) cartSession = udRes.data.cart_session;
+            if (udRes.data?.order_total) summaryTotal = Number(udRes.data.order_total);
+        } catch (udErr: any) {
+            console.log('Payments user-details notice:', udErr.response?.status, udErr.response?.data || udErr.message);
+        }
+
+        const rawPhone = String(acc.phone || acc.mobile || '').replace(/^\++/, '+');
+        const formattedPhone = rawPhone.startsWith('+') ? rawPhone : `+91${rawPhone.replace(/\D/g, '').slice(-10)}`;
+
+        // 4c. Razorpay Customer Auth (/api/v1/customer/auth, matches curls/paymentauth.txt)
+        try {
+            await axios.post('https://prod.meeshoapi.com/api/v1/customer/auth', {
+                payment_provider: "RAZORPAY",
+                customer_details: {
+                    customer_reference: formattedPhone
+                },
+                user_id: Number(acc.user_id)
+            }, { headers, timeout: 8000 });
+        } catch (custAuthErr: any) {
+            console.log('Customer auth notice:', custAuthErr.response?.status, custAuthErr.response?.data || custAuthErr.message);
+        }
+
+        await humanDelay(900, 1600);
+
+        // 4d. Offers List (/api/v3/offers/list, matches curls/offerlist.txt)
+        currentStepName = 'POST /api/v3/offers/list';
+        try {
+            const offersPayload = {
+                customer: {
+                    email: null,
+                    id: String(acc.user_id),
+                    phone: formattedPhone,
+                    udf1: "enable"
+                },
+                merchant_key_id: "9970",
+                order: {
+                    amount: String(summaryTotal || s.price || 0),
+                    currency: "INR",
+                    merchant_id: "meesho",
+                    payment_channel: "ANDROID",
+                    udf1: "enable",
+                    udf3: "applicable",
+                    udf4: "not_applicable",
+                    udf5: "not_applicable",
+                    udf6: "not_applicable",
+                    udf7: "variant_1",
+                    udf8: "not_applicable",
+                    udf9: "not_applicable",
+                    udf10: String(s.productId || "")
+                },
+                payment_method_info: [
+                    {
+                        payment_channel: "ANDROID",
+                        payment_method: "UPI",
+                        payment_method_reference: "com.helper.upibridge",
+                        payment_method_type: "UPI",
+                        txn_type: "UPI_PAY",
+                        upi_app: "com.helper.upibridge",
+                        upi_vpa: null,
+                        card_token: null,
+                        card_number: null,
+                        card_alias: null,
+                        card_bin: null,
+                        card_fingerprint: null,
+                        issuing_card_bank: null,
+                        card_network: null,
+                        card_type: null,
+                        bank_code: null,
+                        nb_bank: null,
+                        wallet_provider: null,
+                        payment_method_fingerprint: null,
+                        payment_provider: "JUSPAY_S2S",
+                        payment_aggregator: "MPS"
+                    },
+                    {
+                        payment_channel: "ANDROID",
+                        payment_method: "MOBIKWIK",
+                        payment_method_reference: "MOBIKWIK",
+                        payment_method_type: "WALLET",
+                        txn_type: null,
+                        upi_app: null,
+                        upi_vpa: null,
+                        card_token: null,
+                        card_number: null,
+                        card_alias: null,
+                        card_bin: null,
+                        card_fingerprint: null,
+                        issuing_card_bank: null,
+                        card_network: null,
+                        card_type: null,
+                        bank_code: null,
+                        nb_bank: null,
+                        wallet_provider: "MOBIKWIK",
+                        payment_method_fingerprint: null,
+                        payment_provider: "JUSPAY",
+                        payment_aggregator: "JUSPAY"
+                    },
+                    ...["NB_SBI", "NB_HDFC", "NB_ICICI", "NB_AXIS"].map(nb => ({
+                        payment_channel: "ANDROID",
+                        payment_method: nb,
+                        payment_method_reference: nb,
+                        payment_method_type: "NB",
+                        txn_type: null,
+                        upi_app: null,
+                        upi_vpa: null,
+                        card_token: null,
+                        card_number: null,
+                        card_alias: null,
+                        card_bin: null,
+                        card_fingerprint: null,
+                        issuing_card_bank: null,
+                        card_network: null,
+                        card_type: null,
+                        bank_code: null,
+                        nb_bank: nb,
+                        wallet_provider: null,
+                        payment_method_fingerprint: null,
+                        payment_provider: "JUSPAY",
+                        payment_aggregator: "JUSPAY"
+                    }))
+                ],
+                context: "PAYMENT",
+                include_all_offers: true,
+                user_id: Number(acc.user_id)
+            };
+            await axios.post('https://prod.meeshoapi.com/api/v3/offers/list', offersPayload, {
+                headers: { ...headers, 'line-of-business': 'MEESHO_MARKETPLACE' },
+                timeout: 8000
+            });
+        } catch (offerErr: any) {
+            console.log('Offers list notice:', offerErr.response?.status, offerErr.response?.data || offerErr.message);
+        }
+
+        // 4e. BNPL Eligibility (/api/v1/bnpl/eligibility, matches curls/eligible.txt)
+        try {
+            await axios.post('https://prod.meeshoapi.com/api/v1/bnpl/eligibility', {
+                amount: Number(summaryTotal || s.price || 0),
+                ip_address: acc.identity?.xff || '192.168.1.68',
+                carrier_name: acc.identity?.carrier || '',
+                device_manufacturer: acc.identity?.make || 'Oppo',
+                device_model: acc.identity?.model || 'Oppo A37',
+                user_id: Number(acc.user_id)
+            }, { headers, timeout: 6000 });
+        } catch (bnplErr: any) {
+            console.log('BNPL eligibility notice:', bnplErr.response?.status, bnplErr.response?.data || bnplErr.message);
+        }
+
+        await humanDelay(1400, 2400);
+
+        // 5. Payment Info (UPI QR mode — exact match to curls/payqr.txt)
         currentStepName = 'POST /api/1.0/cart/paymentinfo';
-        await ctx.reply('💳 <b>[4/5]</b> Fetching payment & billing details...', HTML);
-
-        let isCOD = s.paymentMethod === 'cod';
-
-        const paymentInstrument = isCOD ? null : {
-            payment_method_type: "UPI",
-            payment_method: "UPI",
-            payment_aggregator: "MPS",
-            payment_provider: "JUSPAY_S2S",
-            processor_id: "internal_native",
-            payment_card_type: "",
-            payment_card_issuer: "",
-            txn_type: "UPI_PAY",
-            upi_app: "com.helper.upibridge",
-            card_type: null,
-            bank_code: null,
-            card_bin: null,
-            card_fingerprint: null,
-            payment_method_fingerprint: null,
-            issuing_card_bank: null
-        };
-
-        // Query paymentinfo with requested mode matching Meesho App
         const paymentInfoPayload = {
             context: "payment_summary",
             identifier: "buy_now",
@@ -796,10 +1557,10 @@ async function runCheckoutPipeline(ctx: any) {
             dest_pin: null,
             address_id: null,
             customerAmount: null,
-            payment_modes: isCOD ? ["cod"] : ["online_v2"],
-            replaceable: false,
+            payment_modes: ["upi_qr"],
+            replaceable: null,
             item: null,
-            payment_instrument: paymentInstrument,
+            payment_instrument: null,
             bank_offers: null,
             filter_products: null,
             is_self_pickup: null,
@@ -814,162 +1575,193 @@ async function runCheckoutPipeline(ctx: any) {
         }
         if (payRes.data?.cart_session) cartSession = payRes.data.cart_session;
 
-        // Calculate amount accurately from Meesho paymentinfo result
-        const resTotal = payRes.data?.result?.total || payRes.data?.result?.effective_total;
-        const resPpd = payRes.data?.result?.effective_total_with_ppd;
-        let customerAmount = isCOD
-            ? (resTotal || s.price || 0)
-            : (resPpd || resTotal || s.price || 0);
+        // Calculate amount accurately from Meesho paymentinfo result (Online UPI only)
+        const payResult = payRes.data?.result || {};
+        const resPpd = payResult.effective_total_with_ppd || payResult.effective_total || payResult.total;
+        let customerAmount = Number(resPpd || summaryTotal || s.prepaidPrice || s.price || 0);
 
-        const paymentMethodLabel = isCOD ? '💵 Cash on Delivery (COD)' : '📱 Online UPI QR';
+        const bannerDiscount = payResult.price_detail_banner_info?.display_text || '';
+        const discountDetails = (payResult.price_break_up || [])
+            .flatMap((b: any) => b.details || [])
+            .filter((d: any) => Number(d.value) < 0)
+            .map((d: any) => `${d.display_name}: ₹${Math.abs(Number(d.value))}`)
+            .join(' | ');
 
-        // Payment Summary
-        await ctx.reply(
-            `💰 <b>Payment Summary</b>\n\n` +
-            `📦 <b>Product:</b> ${H(s.productTitle || String(s.productId))}\n` +
-            `🏷️ <b>Variant:</b> ${H(s.variationName || 'Free Size')}\n` +
-            (s.mrp && s.price && s.mrp > s.price ? `🏷️ <b>MRP:</b> ₹${s.mrp}  →  <b>Price:</b> ₹${customerAmount} (Save ₹${s.mrp - customerAmount})\n` : '') +
-            `💳 <b>Total Amount:</b> ₹${customerAmount}\n` +
-            `🛍️ <b>Payment Mode:</b> ${paymentMethodLabel}\n` +
-            `📍 <b>Delivery Address ID:</b> <code>${s.addressId}</code>`,
-            HTML
+        await updateProgress(
+            `💰 Online UPI Amount: ₹${customerAmount}` +
+            (discountDetails ? `\n🏷️ Discounts: ${H(discountDetails)}` : (bannerDiscount ? `\n🏷️ ${H(bannerDiscount)}` : ''))
         );
 
-        // 6. Preorder Submission
+        // 6. Preorder Submission (UPI QR via Juspay HyperAPI — exact match to curls/payqrpre.txt)
+        let activeShieldId = acc.shield_session_id || acc.shieldSessionId || headers['shield-session-id'] || '';
+        if (!activeShieldId) {
+            activeShieldId = await generateShieldSession(acc.identity);
+            if (activeShieldId) {
+                acc.shield_session_id = activeShieldId;
+                acc.shieldSessionId = activeShieldId;
+                headers['shield-session-id'] = activeShieldId;
+            }
+        }
+        if (activeShieldId) {
+            await sendShieldAttributes(activeShieldId, 'PLACE_ORDER', acc.user_id, acc.identity);
+        }
+
         currentStepName = 'POST /api/4.0/preorders';
-        await ctx.reply(`🚀 <b>[5/5]</b> Submitting final order via ${isCOD ? 'COD' : 'UPI QR'}...`, HTML);
-        const preorderHeaders = {
-            ...headers
+        const preorderHeaders = { ...headers };
+        const preorderPayload = {
+            payment_method_type: "UPI",
+            identifier: "buy_now",
+            payment_aggregator: "JUSPAY",
+            is_selling_to_customer: false,
+            cart_session: cartSession,
+            address_id: Number(s.addressId),
+            customer_amount: Number(customerAmount),
+            payment_flow_type: "qr",
+            sender_id: -1,
+            payment_meta_data: {
+                expiry_time: 15
+            },
+            payment_provider: "JUSPAY",
+            processor_id: "in.juspay.hyperapi",
+            payment_method: "UPI",
+            enable_price_unbundling: true,
+            user_id: Number(acc.user_id)
         };
 
-        const buildPreorderPayload = (asCOD: boolean, currentCartSession: string, amount: number) => {
-            if (asCOD) {
-                return {
-                    payment_method_type: "COD",
+        // Human pause: simulating user verifying final billing & tapping Pay/Submit
+        await humanDelay(2200, 3800);
+
+        // Collect distinct amount candidates from a cart/paymentinfo result (first-order accounts
+        // get a prepaid discount, so the payable amount can differ between these fields).
+        const collectAmountCandidates = (result: any, ...fallbacks: any[]): number[] => {
+            const raw = [
+                result?.effective_total_with_ppd,
+                result?.effective_total,
+                result?.effective_amount_all_payment,
+                result?.total,
+                ...fallbacks
+            ];
+            return [...new Set(raw.map(Number).filter((n) => Number.isFinite(n) && n > 0))];
+        };
+
+        // Re-sync cart after Meesho reports "Your cart has been updated" — fetch fresh
+        // payment summary + paymentinfo (upi_qr) to get the latest cart_session and amount.
+        const resyncCartForPreorder = async (): Promise<number[]> => {
+            let freshResult: any = null;
+            try {
+                const sumRes = await axios.post('https://prod.meeshoapi.com/api/9.0/cart', {
+                    context: "payment_summary",
                     identifier: "buy_now",
-                    payment_aggregator: null,
-                    is_selling_to_customer: false,
-                    cart_session: currentCartSession,
-                    vpa: null,
-                    address_id: Number(s.addressId),
-                    direct_wallet_token: null,
-                    customer_amount: Number(amount),
-                    upi_package_name: null,
-                    payment_flow_type: null,
-                    sender_id: -1,
-                    card_token: null,
-                    payment_provider: null,
-                    processor_id: null,
-                    payment_method: "COD",
-                    enable_price_unbundling: true,
+                    cart_session: cartSession,
+                    dest_pin: null,
+                    address_id: null,
+                    customerAmount: null,
+                    payment_modes: [],
+                    replaceable: false,
+                    item: null,
+                    payment_instrument: null,
+                    bank_offers: null,
+                    filter_products: null,
+                    is_self_pickup: null,
+                    self_pickup_address: null,
+                    is_emi: null,
                     user_id: Number(acc.user_id)
-                };
-            } else {
-                return {
-                    payment_method_type: "UPI",
-                    identifier: "buy_now",
-                    payment_aggregator: "MPS",
-                    is_selling_to_customer: false,
-                    cart_session: currentCartSession,
-                    vpa: null,
-                    address_id: Number(s.addressId),
-                    direct_wallet_token: null,
-                    customer_amount: Number(amount),
-                    upi_package_name: "com.helper.upibridge",
-                    payment_flow_type: "intent",
-                    sender_id: -1,
-                    card_token: null,
-                    payment_provider: "JUSPAY_S2S",
-                    processor_id: "internal_native",
-                    payment_method: "UPI",
-                    enable_price_unbundling: true,
-                    user_id: Number(acc.user_id)
-                };
+                }, { headers, timeout: 8000 });
+                if (sumRes.data?.cart_session) cartSession = sumRes.data.cart_session;
+                freshResult = sumRes.data?.result || freshResult;
+            } catch (e: any) {
+                console.log('[Preorder resync] payment_summary notice:', e.response?.status, e.response?.data || e.message);
             }
+
+            try {
+                const freshPayRes = await axios.post('https://prod.meeshoapi.com/api/1.0/cart/paymentinfo', {
+                    ...paymentInfoPayload,
+                    cart_session: cartSession
+                }, { headers, timeout: 8000 });
+                if (freshPayRes.data?.cart_session) cartSession = freshPayRes.data.cart_session;
+                if (freshPayRes.data?.result) freshResult = freshPayRes.data.result;
+            } catch (e: any) {
+                console.log('[Preorder resync] paymentinfo notice:', e.response?.status, e.response?.data || e.message);
+            }
+
+            return collectAmountCandidates(freshResult, customerAmount);
         };
 
-        let preorderPayload = buildPreorderPayload(isCOD, cartSession, customerAmount);
+        const isCartUpdatedError = (err: any) => {
+            const text = `${err?.code || ''} ${err?.title || ''} ${err?.message || ''}`.toLowerCase();
+            return text.includes('review cart') || text.includes('cart has been updated') || text.includes('cart_updated');
+        };
+
+        const MAX_PREORDER_ATTEMPTS = 4;
+        let amountQueue: number[] = collectAmountCandidates(payResult, customerAmount)
+            .sort((a, b) => (a === customerAmount ? -1 : b === customerAmount ? 1 : 0));
         let orderRes: any = null;
+        let lastPreorderErr: any = null;
 
-        try {
-            orderRes = await axios.post('https://prod.meeshoapi.com/api/4.0/preorders', preorderPayload, { headers: preorderHeaders });
-        } catch (preErr: any) {
-            const errMsg = JSON.stringify(preErr.response?.data || preErr.message);
-            console.log('Preorder error:', errMsg);
-            throw preErr;
-        }
+        for (let attempt = 1; attempt <= MAX_PREORDER_ATTEMPTS; attempt++) {
+            const tryAmount = amountQueue.shift() ?? customerAmount;
+            preorderPayload.cart_session = cartSession;
+            preorderPayload.customer_amount = Number(tryAmount);
 
-        if (orderRes.data?.success === false) {
-            const err = orderRes.data?.error || {};
-            // If Online UPI QR failed because Meesho disabled QR on this item/seller:
-            if (!isCOD && (err?.reason === 'CART_INELIGIBLE' || err?.reason === 'PAYMENT_MODE_NOT_AVAILABLE' || err?.title === 'Review Cart')) {
-                await ctx.reply(`⚠️ <i>Online UPI failed or is ineligible on this cart.\nAutomatically falling back to <b>Cash on Delivery (COD)</b> to place your order...</i>`, HTML);
-                isCOD = true;
-                customerAmount = resTotal || customerAmount;
-                preorderPayload = buildPreorderPayload(true, cartSession, customerAmount);
+            try {
                 orderRes = await axios.post('https://prod.meeshoapi.com/api/4.0/preorders', preorderPayload, { headers: preorderHeaders });
+            } catch (preErr: any) {
+                const body = preErr.response?.data;
+                console.log(`Preorder error (attempt ${attempt}):`, JSON.stringify(body || preErr.message));
+                const httpErr = body?.error || body;
+                if (!isCartUpdatedError(httpErr) || attempt === MAX_PREORDER_ATTEMPTS) throw preErr;
+                lastPreorderErr = httpErr;
+                orderRes = null;
             }
+
+            if (orderRes && orderRes.data?.success !== false) {
+                customerAmount = Number(tryAmount);
+                break;
+            }
+
+            const err = orderRes?.data?.error || lastPreorderErr || {};
+            if (orderRes) console.log(`Preorder rejected (attempt ${attempt}, amount ₹${tryAmount}):`, JSON.stringify(orderRes.data).slice(0, 1500));
+
+            if (!isCartUpdatedError(err) || attempt === MAX_PREORDER_ATTEMPTS) {
+                throw new Error(`Meesho Preorder Error: ${err?.title || ''} - ${err?.message || JSON.stringify(err)}`);
+            }
+
+            // Cart changed on Meesho side (e.g. first-order prepaid discount) — re-sync and retry
+            if (attempt === 1) await updateProgress('🔄 Cart updated by Meesho, re-syncing...');
+            await humanDelay(1200, 2000);
+            const fresh = await resyncCartForPreorder();
+            // Fresh amounts first, then any untried old candidates
+            amountQueue = [...new Set([...fresh, ...amountQueue])];
+            orderRes = null;
+            lastPreorderErr = null;
         }
 
-        if (orderRes.data?.success === false) {
-            const err = orderRes.data?.error || {};
-            throw new Error(`Meesho Preorder Error: ${err?.title || ''} - ${err?.message || JSON.stringify(err)}`);
+        if (!orderRes || orderRes.data?.success === false) {
+            throw new Error('Meesho Preorder Error: Review Cart - Your cart has been updated. Please try again.');
         }
 
+        const preOrderId = orderRes.data?.pre_order_id ||
+            orderRes.data?.data?.pre_order_id ||
+            orderRes.data?.preorder_id ||
+            orderRes.data?.data?.preorder_id ||
+            orderRes.data?.id ||
+            orderRes.data?.result?.id ||
+            -1;
         const orderNum = orderRes.data?.order_num || orderRes.data?.data?.order_num || orderRes.data?.order_id || 'OK';
 
-        let intentUrl = '';
-        let transactionId = '';
-
-        if (orderRes.data?.transaction_params) {
-            let tx: any = orderRes.data.transaction_params;
-            if (typeof tx === 'string') {
-                try { tx = JSON.parse(tx); } catch { }
-            }
-            transactionId = tx?.transaction_id || tx?.payload?.transaction_id || '';
-            intentUrl = tx?.payload?.payment_details?.data?.upi?.intent_url || '';
+        const { transactionId, intentUrl } = extractUpiPaymentParams(orderRes.data);
+        if (!intentUrl) {
+            console.error('❌ [Preorder] Missing UPI QR / intent URL in /api/4.0/preorders response:', JSON.stringify(orderRes.data).slice(0, 1500));
+            throw new Error(`Meesho did not return a valid UPI QR / intent URL for Order #${orderNum}. Please check logs and try again.`);
         }
 
-        if (!intentUrl && orderRes.data?.qr_transaction_params) {
-            let qr: any = orderRes.data.qr_transaction_params;
-            if (typeof qr === 'string') {
-                try { qr = JSON.parse(qr); } catch { }
-            }
-            intentUrl = qr?.payload?.intent_url || '';
-        }
-
-        let orderStatusMsg = "We have received your order";
-        let estDelivery = "";
-
-        // 7. For COD, MUST confirm order via POST /api/3.0/order to finalize it into Meesho OMS!
-        if (isCOD) {
-            currentStepName = 'POST /api/3.0/order (Confirm Order)';
-            try {
-                console.log(`Confirming COD order ${orderNum} via POST /api/3.0/order...`);
-                const confirmRes = await axios.post('https://prod.meeshoapi.com/api/3.0/order', {
-                    pre_order_id: -1,
-                    is_selling_to_customer: false,
-                    order_num: orderNum,
-                    cart_session: cartSession,
-                    user_id: Number(acc.user_id)
-                }, { headers: preorderHeaders });
-
-                console.log('Order confirmation response:', confirmRes.status, confirmRes.data?.order_status);
-                if (confirmRes.data?.order_status_message) {
-                    orderStatusMsg = confirmRes.data.order_status_message;
-                }
-                estDelivery = confirmRes.data?.orders?.[0]?.delivery_details?.estimated_delivery_date || '';
-            } catch (confErr: any) {
-                console.error('Order confirm call failed:', confErr.response?.data || confErr.message);
-                throw new Error(`Order Confirmation Failed: ${JSON.stringify(confErr.response?.data || confErr.message)}`);
-            }
-        }
+        await updateProgress('🧾 Order placed');
 
         // Record order
         saveOrder({
             orderNum,
             subOrderNum: `${orderNum}_1`,
-            juspayOrderId: transactionId || (isCOD ? 'COD_ORDER' : ''),
+            juspayOrderId: transactionId || '',
             amount: customerAmount,
             productId: s.productId,
             productTitle: s.productTitle || '',
@@ -978,29 +1770,17 @@ async function runCheckoutPipeline(ctx: any) {
             phone: s.addrPhone || acc.phone || '',
             date: new Date().toISOString(),
             telegramUserId: ctx.from?.id,
-            status: isCOD ? 'CONFIRMED_COD' : 'PENDING_ONLINE_PAYMENT',
+            status: 'PENDING_ONLINE_PAYMENT',
             accountPhone: acc.phone || acc.mobile || '',
-            accountUserId: acc.user_id
+            accountUserId: acc.user_id,
+            cartSession: cartSession || '',
+            preOrderId: preOrderId
         });
 
-        if (isCOD) {
-            await ctx.reply(
-                `🎉 <b>Order Placed & Confirmed on Meesho!</b>\n\n` +
-                `🧾 <b>Meesho Order Number:</b> <code>${H(orderNum)}</code>\n` +
-                `📦 <b>Product:</b> ${H(s.productTitle || String(s.productId))}\n` +
-                `🏷️ <b>Variant:</b> ${H(s.variationName || 'Free Size')}\n` +
-                `💰 <b>Amount to Pay on Delivery:</b> ₹${customerAmount}\n` +
-                `📍 <b>Delivery Address ID:</b> <code>${s.addressId}</code>\n` +
-                (estDelivery ? `🚚 <b>Estimated Delivery:</b> ${H(estDelivery)}\n` : '') +
-                `\n✅ <b>Status:</b> ${H(orderStatusMsg)}\n\n` +
-                `<i>You can now see this order in the "My Orders" tab of your Meesho app!</i>`,
-                HTML
-            );
-            return ctx.scene.leave();
-        }
-
         // Online UPI QR Flow:
-        const finalUpiLink = intentUrl || `upi://pay?pa=MEESHOONLINEPG@ybl&pn=Meesho&am=${customerAmount}&tr=${orderNum}&tn=Payment%20for%20meesho-${orderNum}`;
+        await updateProgress(`📟 Payment ready — pay ₹${customerAmount}.00 via UPI`);
+
+        const finalUpiLink = intentUrl;
 
         await ctx.reply(
             `🎉 <b>Order Created on Meesho!</b>\n\n` +
@@ -1031,7 +1811,11 @@ async function runCheckoutPipeline(ctx: any) {
         const qrKeyboard = {
             inline_keyboard: [
                 [
-                    { text: '❌ Cancel Order / Go Back', callback_data: `cancel_order:${orderNum}` }
+                    { text: '🔄 Check Payment Status', callback_data: `check_payment:${orderNum}` },
+                    { text: '❌ Cancel Order', callback_data: `cancel_order:${orderNum}` }
+                ],
+                [
+                    { text: '📤 Export Meesho Auth Session', callback_data: `export_order_session:${orderNum}` }
                 ]
             ]
         };
@@ -1060,7 +1844,10 @@ async function runCheckoutPipeline(ctx: any) {
             userId: Number(acc.user_id),
             headers: preorderHeaders,
             chatId: ctx.chat?.id,
-            customerAmount
+            customerAmount,
+            preOrderId: preOrderId,
+            statusMsgId: statusMsg?.message_id,
+            progressLines
         };
         activePayments.set(String(orderNum), sessInfo);
 
@@ -1073,25 +1860,17 @@ async function runCheckoutPipeline(ctx: any) {
                 pollCount++;
                 if (pollCount > maxPolls || !activePayments.has(String(orderNum))) {
                     clearInterval(pollInterval);
-                    activePayments.delete(String(orderNum));
                     return;
                 }
                 try {
                     const statusRes = await axios.get(`https://prod.meeshoapi.com/api/v3/payments/${transactionId}/status?sync=true`, { headers: pollHeaders });
                     const pStatus = statusRes.data?.status || statusRes.data?.payment_status || statusRes.data?.result?.status;
                     if (pStatus === 'SUCCESS' || pStatus === 'COMPLETED' || pStatus === 'CHARGED') {
-                        clearInterval(pollInterval);
-                        activePayments.delete(String(orderNum));
-                        await ctx.reply(
-                            `✅ <b>Payment Successful!</b>\n\n` +
-                            `🎉 <b>Order #${orderNum} has been confirmed on Meesho!</b>\n` +
-                            `💰 Paid: ₹${customerAmount}\n` +
-                            `📦 Check your Meesho app under "My Orders" to track delivery.`,
-                            HTML
-                        );
+                        await handlePaymentSuccess(String(orderNum), sessInfo, ctx);
                     } else if (pStatus === 'FAILED') {
                         clearInterval(pollInterval);
                         activePayments.delete(String(orderNum));
+                        updateOrderStatus(String(orderNum), 'PAYMENT_FAILED');
                         await ctx.reply(`❌ <b>Payment Failed on Meesho</b> for Order #${orderNum}.`, HTML);
                     }
                 } catch { }
@@ -1113,22 +1892,203 @@ async function runCheckoutPipeline(ctx: any) {
     return ctx.scene.leave();
 }
 
+// ─── Direct In-Bot Phone Login & Signup Wizard Scene ─────────────────────────
+const phoneLoginWizard = new Scenes.WizardScene<BotCtx>(
+    'PHONE_LOGIN_WIZARD',
+
+    // Step 0: Prompt user for 10-digit mobile number
+    async (ctx) => {
+        await ctx.reply(
+            '📱 <b>Meesho Direct Phone Login & Signup</b>\n\n' +
+            'Please enter your <b>10-digit Indian mobile number</b> (e.g. <code>9876543210</code>):\n\n' +
+            '<i>• Works for both new numbers (auto-sign up + First Order Discount) and existing accounts.\n' +
+            '• Type /cancel anytime to return to main menu.</i>',
+            HTML
+        );
+        return ctx.wizard.next();
+    },
+
+    // Step 1: Receive phone number, request OTP via Meesho RSA SMS Auth
+    withCancelCheck(async (ctx) => {
+        const rawText = ctx.message && 'text' in ctx.message ? ctx.message.text : '';
+        const phone = rawText.replace(/\D/g, '').slice(-10);
+
+        if (phone.length !== 10) {
+            await ctx.reply(
+                '❌ <b>Invalid Phone Number!</b>\n\n' +
+                'Please enter a valid 10-digit mobile number (e.g. <code>9876543210</code>), or type /cancel:',
+                HTML
+            );
+            return;
+        }
+
+        const waitMsg = await ctx.reply(`⏳ <i>Requesting OTP for +91 ${phone} via OTPLess...</i>`, HTML);
+
+        const res = await requestLoginOtp(phone);
+        if (!res.success || (!res.otplessSession && !res.requestId)) {
+            try { await ctx.telegram.deleteMessage(ctx.chat!.id, waitMsg.message_id); } catch { }
+            await ctx.reply(
+                `❌ <b>OTP Request Failed:</b>\n${H(res.error || 'Could not send OTP')}\n\n` +
+                'Please check the number and try again, or type /cancel:',
+                HTML
+            );
+            return;
+        }
+
+        ctx.scene.session.loginPhone = phone;
+        // Store OTPLess session or native requestId in loginRequestId field
+        if (res.otplessSession) {
+            const { state, tsId, inId, uid, asId, token, phone: otplessPhone } = res.otplessSession;
+            ctx.scene.session.loginRequestId = `otpless:${state}|${tsId}|${inId}|${uid}|${asId}|${token}|${otplessPhone}`;
+        } else {
+            ctx.scene.session.loginRequestId = res.requestId ?? '';
+        }
+        ctx.scene.session.loginDevice = res.device;
+
+        try { await ctx.telegram.deleteMessage(ctx.chat!.id, waitMsg.message_id); } catch { }
+
+        await ctx.reply(
+            `📩 <b>OTP Sent Successfully!</b>\n\n` +
+            `Meesho has sent a 6-digit SMS OTP to <code>+91 ${phone}</code>.\n\n` +
+            `Please reply with the <b>6-digit OTP</b>:\n\n` +
+            `<i>(Type /cancel to cancel)</i>`,
+            HTML
+        );
+        return ctx.wizard.next();
+    }),
+
+    // Step 2: Receive 6-digit OTP, verify and complete login & ₹190 FOD priming
+    withCancelCheck(async (ctx) => {
+        const rawText = ctx.message && 'text' in ctx.message ? ctx.message.text : '';
+        const otp = rawText.replace(/\D/g, '').trim();
+
+        if (otp.length !== 6) {
+            await ctx.reply(
+                '❌ <b>Invalid OTP!</b>\n\nPlease enter the 6-digit code received via SMS (e.g. <code>123456</code>), or type /cancel:',
+                HTML
+            );
+            return;
+        }
+
+        const requestId = ctx.scene.session.loginRequestId;
+        const device = ctx.scene.session.loginDevice;
+
+        if (!requestId || !device) {
+            await ctx.reply('⚠️ Session expired. Please start again with /login.');
+            return ctx.scene.leave();
+        }
+
+        const waitMsg = await ctx.reply('⏳ <i>Verifying OTP & activating First Order Discount on Meesho...</i>', HTML);
+
+        const telegramUserId = ctx.from?.id;
+        const verifyRes = await verifyLoginOtp(requestId, otp, device, telegramUserId);
+
+        try { await ctx.telegram.deleteMessage(ctx.chat!.id, waitMsg.message_id); } catch { }
+
+        if (!verifyRes.success || !verifyRes.user) {
+            await ctx.reply(
+                `❌ <b>Login Failed:</b>\n${H(verifyRes.error || 'Invalid OTP code')}\n\n` +
+                'Please enter the 6-digit OTP again, or type /cancel to start over:',
+                HTML
+            );
+            return;
+        }
+
+        const isNew = verifyRes.user.isNew;
+        const maskedPhone = verifyRes.user.phone;
+        const uid = verifyRes.user.userId;
+
+        await ctx.reply(
+            `🎉 <b>Meesho Account Authenticated & Activated!</b>\n\n` +
+            `📱 <b>Phone:</b> <code>${H(maskedPhone)}</code>\n` +
+            `🆔 <b>User ID:</b> <code>${uid}</code>\n` +
+            `🏷️ <b>Type:</b> ${isNew ? '✨ Fresh New Account (FOD Ready)' : '👤 Existing Active Account'}\n` +
+            `🎁 <b>Discount:</b> <b>${H(verifyRes.account?.bucketText || 'First Order Discount Active')}</b>\n\n` +
+            `✅ <i>Account saved & set as Active. You can now tap <b>🛒 Order</b> below to place orders instantly, or tap below to export session for Meesho Auth:</i>`,
+            {
+                ...HTML,
+                reply_markup: {
+                    inline_keyboard: [
+                        [{ text: '📤 Export Meesho Auth Session', callback_data: `export_acc:${uid}` }]
+                    ]
+                }
+            }
+        );
+
+        return ctx.scene.leave();
+    })
+);
+
 // ─── Telegraf Stage & Launch ──────────────────────────────────────────────────
-const stage = new Scenes.Stage<BotCtx>([orderWizard]);
-const bot = new Telegraf<BotCtx>(BOT_TOKEN);
+const stage = new Scenes.Stage<BotCtx>([orderWizard, phoneLoginWizard]);
+const telegramIpv4Agent = new https.Agent({ family: 4, keepAlive: true });
+const bot = new Telegraf<BotCtx>(BOT_TOKEN, {
+    telegram: { agent: telegramIpv4Agent }
+});
 bot.use(session());
 bot.use(stage.middleware());
 
 const MAIN_KEYBOARD = Markup.keyboard([
-    ['🛒 Order', '➕ Add JSON'],
-    ['📦 My Orders', '👤 Accounts']
+    ['🛒 Order', '📱 Phone Login'],
+    ['➕ Add JSON', '👤 Accounts'],
+    ['📦 My Orders', '📤 Export Session']
 ]).resize();
+
+async function sendExportedSession(ctx: any, acc: any, label = 'Active Account'): Promise<void> {
+    if (!acc || !acc.xo) {
+        await ctx.reply('❌ No valid session credentials found to export.');
+        return;
+    }
+    const exportData = formatSessionForExport(acc);
+    const jsonStr = JSON.stringify(exportData, null, 2);
+    const phone = exportData.phone || exportData.mobile;
+    const uid = exportData.user_id;
+
+    const fileBuffer = Buffer.from(jsonStr, 'utf-8');
+    const filename = `meesho_session_${exportData.mobile || uid}.json`;
+
+    const caption = `📤 <b>Meesho Auth Session Export</b>\n\n` +
+        `📱 <b>Account:</b> <code>${H(phone)}</code>\n` +
+        `🆔 <b>User ID:</b> <code>${uid}</code>\n` +
+        `🏷️ <b>Label:</b> ${H(label)}\n\n` +
+        `📋 <i>Tap code to copy, or import the attached .json directly into Meesho Auth:</i>\n\n` +
+        `<code>${H(jsonStr)}</code>`;
+
+    try {
+        if (caption.length <= 1024) {
+            await ctx.replyWithDocument(
+                { source: fileBuffer, filename },
+                { caption, parse_mode: 'HTML' }
+            );
+        } else {
+            await ctx.reply(
+                `📤 <b>Meesho Auth Session Export</b>\n\n` +
+                `📱 <b>Account:</b> <code>${H(phone)}</code>\n` +
+                `🆔 <b>User ID:</b> <code>${uid}</code>\n` +
+                `🏷️ <b>Label:</b> ${H(label)}\n\n` +
+                `<code>${H(jsonStr)}</code>`,
+                HTML
+            );
+            await ctx.replyWithDocument({ source: fileBuffer, filename });
+        }
+    } catch {
+        await ctx.reply(
+            `📤 <b>Meesho Auth Session Export</b>\n\n` +
+            `📱 <b>Account:</b> <code>${H(phone)}</code>\n` +
+            `🆔 <b>User ID:</b> <code>${uid}</code>\n\n` +
+            `<code>${H(jsonStr)}</code>`,
+            HTML
+        );
+    }
+}
 
 async function showMyOrders(ctx: any): Promise<void> {
     const telegramUserId = ctx.from?.id;
     const active = await getActiveAccount(telegramUserId);
 
     let liveMsg = '';
+    const inlineButtons: any[] = [];
+
     if (active?.xo && active?.userId) {
         try {
             const h = buildHeaders(active);
@@ -1140,7 +2100,7 @@ async function showMyOrders(ctx: any): Promise<void> {
             if (meeshoOrders.length > 0) {
                 liveMsg += `📦 <b>My Orders — +${H(active.phone || active.userId)}:</b>\n\n`;
                 meeshoOrders.forEach((mo: any) => {
-                    const oNum = mo.order_num || mo.order_id || 'N/A';
+                    const oNum = String(mo.order_num || mo.order_id || 'N/A');
                     const pTitle = mo.items?.[0]?.product_title || mo.product_title || 'Item';
                     const st = mo.order_status_message || mo.order_status || mo.status || 'Active';
                     const amt = mo.total_amount || mo.customer_amount || mo.amount || '';
@@ -1148,6 +2108,15 @@ async function showMyOrders(ctx: any): Promise<void> {
                         `Order: <code>#${H(oNum)}</code>\n` +
                         (amt ? `💰 Amount: ₹${amt} | ` : '') +
                         `Status: <b>${H(st)}</b>\n\n`;
+
+                    const stLower = String(st).toLowerCase();
+                    const row: any[] = [
+                        { text: `📤 Session #${oNum}`, callback_data: `export_order_session:${oNum}` }
+                    ];
+                    if (oNum !== 'N/A' && !stLower.includes('cancel') && !stLower.includes('deliver')) {
+                        row.push({ text: `❌ Cancel #${oNum}`, callback_data: `cancel_order:${oNum}` });
+                    }
+                    inlineButtons.push(row);
                 });
             }
         } catch (meErr: any) {
@@ -1156,7 +2125,11 @@ async function showMyOrders(ctx: any): Promise<void> {
     }
 
     if (liveMsg) {
-        await ctx.reply(liveMsg, HTML);
+        const extra: any = { parse_mode: 'HTML' };
+        if (inlineButtons.length > 0) {
+            extra.reply_markup = { inline_keyboard: inlineButtons };
+        }
+        await ctx.reply(liveMsg, extra);
         return;
     }
 
@@ -1172,12 +2145,25 @@ async function showMyOrders(ctx: any): Promise<void> {
             return;
         }
         let msg = '📦 <b>Recent Bot Orders History:</b>\n\n';
+        const localButtons: any[] = [];
         orders.slice(0, 5).forEach((o: any) => {
             msg += `🛒 <b>${H(o.productTitle || o.productId)}</b>\n` +
                 `Order: <code>#${H(o.orderNum)}</code>\n` +
                 `💰 Amount: ₹${o.amount} | Status: <b>${H(o.status)}</b>\n\n`;
+            const st = String(o.status || '').toUpperCase();
+            const row: any[] = [
+                { text: `📤 Session #${o.orderNum}`, callback_data: `export_order_session:${o.orderNum}` }
+            ];
+            if (o.orderNum && !st.includes('CANCEL')) {
+                row.push({ text: `❌ Cancel #${o.orderNum}`, callback_data: `cancel_order:${o.orderNum}` });
+            }
+            localButtons.push(row);
         });
-        await ctx.reply(msg, HTML);
+        const extra: any = { parse_mode: 'HTML' };
+        if (localButtons.length > 0) {
+            extra.reply_markup = { inline_keyboard: localButtons };
+        }
+        await ctx.reply(msg, extra);
     } catch (e: any) {
         await ctx.reply(`Error reading orders: ${e.message}`);
     }
@@ -1257,7 +2243,11 @@ async function sendAccountSelector(ctx: any, page = 1, edit = false): Promise<vo
 
     // Action row
     inlineKeyboard.push([
-        { text: '➕ Add JSON', callback_data: 'prompt_add_json' },
+        { text: '📱 Phone Login', callback_data: 'prompt_phone_login' },
+        { text: '➕ Add JSON', callback_data: 'prompt_add_json' }
+    ]);
+    inlineKeyboard.push([
+        { text: '📤 Export Active', callback_data: 'export_active_acc' },
         { text: '❌ Cancel', callback_data: 'cancel_acc_select' }
     ]);
 
@@ -1279,14 +2269,33 @@ bot.start(async (ctx) => {
         '🤖 <b>KEHAR-STYLE MEESHO ORDER BOT 2.0</b>\n\n' +
         `📦 <b>Database Status:</b> ${mongoStatus}\n\n` +
         '• <b>🛒 Order</b> — Interactive account selector & instant checkout\n' +
+        '• <b>📱 Phone Login</b> — Sign up or login with OTP (Auto First Order Discount)\n' +
         '• <b>➕ Add JSON</b> — Save & activate a new Meesho account session\n' +
         '• <b>📦 My Orders</b> — View orders history & live tracking\n' +
+        '• <b>📤 Export Session</b> — Export session JSON for Meesho Auth app\n' +
         '• <b>👤 Accounts</b> — View and manage all your accounts',
         {
             ...HTML,
             ...MAIN_KEYBOARD
         }
     );
+});
+
+bot.command('login', async (ctx) => {
+    await ctx.scene.enter('PHONE_LOGIN_WIZARD');
+});
+
+bot.command('signup', async (ctx) => {
+    await ctx.scene.enter('PHONE_LOGIN_WIZARD');
+});
+
+bot.hears(['📱 Phone Login', 'Phone Login'], async (ctx) => {
+    await ctx.scene.enter('PHONE_LOGIN_WIZARD');
+});
+
+bot.action('prompt_phone_login', async (ctx) => {
+    await ctx.answerCbQuery();
+    await ctx.scene.enter('PHONE_LOGIN_WIZARD');
 });
 
 bot.command('order', async (ctx) => {
@@ -1302,8 +2311,26 @@ bot.command('orders', async (ctx) => {
 });
 
 bot.command('cancel', async (ctx) => {
+    const rawText = (ctx.message?.text || '').trim();
+    const parts = rawText.split(/\s+/);
+    if (parts.length > 1 && parts[1]) {
+        const orderNum = parts[1].replace(/^#/, '');
+        await cancelMeeshoOrder(ctx, orderNum);
+        return;
+    }
     await ctx.scene.leave();
-    await ctx.reply('Order cancelled. Tap 🛒 Order to restart.', MAIN_KEYBOARD);
+    await ctx.reply('❌ <b>Order process cancelled.</b>\nTap 🛒 Order to restart.', { parse_mode: 'HTML', ...MAIN_KEYBOARD });
+});
+
+bot.command('cancel_order', async (ctx) => {
+    const rawText = (ctx.message?.text || '').trim();
+    const parts = rawText.split(/\s+/);
+    if (parts.length > 1 && parts[1]) {
+        const orderNum = parts[1].replace(/^#/, '');
+        await cancelMeeshoOrder(ctx, orderNum);
+    } else {
+        await ctx.reply('⚠️ Please provide an Order Number to cancel, e.g.:\n<code>/cancel_order 355653189243880896</code>', HTML);
+    }
 });
 
 bot.hears('🛒 Order', async (ctx) => {
@@ -1339,11 +2366,13 @@ bot.action(/^sel_acc:(\d+)$/, async (ctx) => {
 
     const phone = switched.phone || switched.mobile || switched.userId;
     const isUnused = (switched.orderCount || 0) === 0;
+    const offerText = switched.bucketText || (switched.boundOffer?.text ? `${switched.boundOffer.text} on 1st order` : '');
     const badge = isUnused ? '⚪ 0x (Unused - First Order Discount Ready)' : `🟢 ${switched.orderCount}x Used`;
 
     await ctx.reply(
         `✅ <b>Selected Account:</b> <code>+${H(phone)}</code>\n` +
-        `🏷️ <b>Status:</b> ${badge}\n\n` +
+        `🏷️ <b>Status:</b> ${badge}\n` +
+        (offerText ? `🎁 <b>Offer:</b> <b>${H(offerText)}</b>\n\n` : '\n') +
         `📦 <b>Step 2 — Product Link</b>\n\n` +
         `Send a Meesho product URL or numeric Product ID to order:`,
         HTML
@@ -1374,23 +2403,108 @@ bot.action('cancel_acc_select', async (ctx) => {
 
 bot.action('noop', (ctx) => ctx.answerCbQuery());
 
+bot.command(['export', 'session'], async (ctx) => {
+    const rawText = (ctx.message?.text || '').trim();
+    const parts = rawText.split(/\s+/);
+    const target = parts[1];
+    const telegramUserId = ctx.from?.id;
+
+    let acc: any = null;
+    if (target) {
+        acc = await findAccount(target, telegramUserId);
+        if (!acc) {
+            await ctx.reply(`❌ Account matching "${H(target)}" not found.`, HTML);
+            return;
+        }
+    } else {
+        acc = await getActiveAccount(telegramUserId);
+        if (!acc) {
+            await ctx.reply('❌ No active account found. Use /accounts to select or add an account.', HTML);
+            return;
+        }
+    }
+    await sendExportedSession(ctx, acc, target ? `Account ${target}` : 'Currently Active');
+});
+
+bot.hears(['📤 Export Session', 'Export Session'], async (ctx) => {
+    const telegramUserId = ctx.from?.id;
+    const acc = await getActiveAccount(telegramUserId);
+    if (!acc) {
+        await ctx.reply('❌ No active account found. Use /accounts to select or add an account.', HTML);
+        return;
+    }
+    await sendExportedSession(ctx, acc, 'Currently Active');
+});
+
+bot.action('export_active_acc', async (ctx) => {
+    await ctx.answerCbQuery('Exporting active session...');
+    const acc = await getActiveAccount(ctx.from?.id);
+    if (acc) {
+        await sendExportedSession(ctx, acc, 'Currently Active');
+    } else {
+        await ctx.reply('❌ No active account found.', HTML);
+    }
+});
+
+bot.action(/^export_acc:(\d+)$/, async (ctx) => {
+    const uid = Number(ctx.match[1]);
+    await ctx.answerCbQuery('Exporting session...');
+    const acc = await findAccount(uid, ctx.from?.id);
+    if (acc) {
+        await sendExportedSession(ctx, acc, `Account +${acc.phone || acc.userId}`);
+    } else {
+        await ctx.reply('❌ Account not found.', HTML);
+    }
+});
+
+bot.action(/^export_order_session:([a-zA-Z0-9_-]+)$/, async (ctx) => {
+    const oNum = ctx.match[1];
+    await ctx.answerCbQuery('Preparing session...');
+    let targetAcc: any = null;
+    try {
+        if (fs.existsSync('orders.json')) {
+            const orders = JSON.parse(fs.readFileSync('orders.json', 'utf8'));
+            const found = orders.find((o: any) => String(o.orderNum) === oNum);
+            if (found) {
+                targetAcc = await findAccount(found.accountUserId || found.accountPhone, ctx.from?.id);
+            }
+        }
+    } catch { }
+    if (!targetAcc) {
+        targetAcc = await getActiveAccount(ctx.from?.id);
+    }
+    if (targetAcc) {
+        await sendExportedSession(ctx, targetAcc, `Order #${oNum}`);
+    } else {
+        await ctx.reply('❌ Could not locate the session used for this order.', HTML);
+    }
+});
+
 // Global session listener (allows pasting session JSON anytime without /order)
 bot.on('text', async (ctx, next) => {
-    const text = ctx.message.text.trim();
-    if (!text.startsWith('/') && (text.startsWith('{') || text.includes('curl') || text.includes('-H \'xo:'))) {
+    const rawText = ctx.message.text || '';
+    const text = rawText
+        .replace(/[\u00A0\u1680\u2000-\u200B\u2028\u2029\u202F\u205F\u3000\uFEFF]/g, ' ')
+        .replace(/[“”]/g, '"')
+        .trim();
+
+    if (!text.startsWith('/') && (text.startsWith('{') || text.includes('curl') || text.includes('-H \'xo:') || text.includes('"xo"') || text.includes('"user_id"'))) {
         const parsed = parseSessionInput(text);
-        if (parsed?.xo || parsed?.ox) {
+        if (parsed?.xo || parsed?.ox || parsed?.user_id) {
+            await ctx.reply('⏳ <i>Saving and activating account session...</i>', HTML);
             if (parsed.ox) {
                 await refreshXo(parsed);
             }
             const telegramUserId = ctx.from?.id;
             const saved = await saveAccount(parsed, telegramUserId);
             const phone = saved.phone || saved.mobile || saved.userId;
+            const offerText = saved.bucketText || (saved.boundOffer?.text ? `${saved.boundOffer.text} on 1st order` : '');
             await ctx.reply(
                 `🎉 <b>New Account Saved & Activated!</b>\n\n` +
                 `📱 <b>Phone:</b> <code>+${H(phone)}</code>\n` +
                 `🆔 <b>User ID:</b> <code>${saved.userId}</code>\n` +
-                `🏷️ <b>Status:</b> ⚪ 0x (Unused - First Order Discount Ready)\n\n` +
+                `🏷️ <b>Status:</b> ⚪ 0x (Unused - First Order Discount Ready)\n` +
+                (offerText ? `🎁 <b>First Order Offer:</b> <b>${H(offerText)}</b>\n\n` : '\n') +
                 `Tap <b>🛒 Order</b> below to place an order now!`,
                 {
                     ...HTML,
@@ -1398,71 +2512,52 @@ bot.on('text', async (ctx, next) => {
                 }
             );
             return;
+        } else {
+            await ctx.reply('❌ <b>Invalid Session Format:</b> Could not parse account credentials. Please ensure it contains `xo` or `user_id`.', HTML);
+            return;
         }
     }
     return next();
 });
 
+bot.action(/^check_payment:(.+)$/, async (ctx) => {
+    const orderNum = String((ctx.match as RegExpMatchArray)?.[1] || '');
+    if (!orderNum) return;
+
+    const sess = activePayments.get(orderNum);
+    if (!sess) {
+        await ctx.answerCbQuery('Session expired or order already confirmed.');
+        return;
+    }
+
+    await ctx.answerCbQuery('Checking payment status with Meesho...');
+    try {
+        const statusRes = await axios.get(`https://prod.meeshoapi.com/api/v3/payments/${sess.transactionId}/status?sync=true`, { headers: sess.headers });
+        const pStatus = statusRes.data?.status || statusRes.data?.payment_status || statusRes.data?.result?.status;
+
+        if (pStatus === 'SUCCESS' || pStatus === 'COMPLETED' || pStatus === 'CHARGED') {
+            await handlePaymentSuccess(orderNum, sess, ctx);
+        } else if (pStatus === 'FAILED') {
+            if (sess.pollInterval) clearInterval(sess.pollInterval);
+            activePayments.delete(orderNum);
+            updateOrderStatus(orderNum, 'PAYMENT_FAILED');
+            await ctx.reply(`❌ <b>Payment Failed on Meesho</b> for Order #${orderNum}.`, HTML);
+        } else {
+            await ctx.reply(
+                `⏳ <b>Payment Status: Pending (${pStatus || 'Awaiting Payment'})</b>\n\n` +
+                `Please complete the payment in your UPI app (PhonePe / GPay / Paytm), then tap <b>🔄 Check Payment Status</b> again.`,
+                HTML
+            );
+        }
+    } catch (err: any) {
+        await ctx.reply(`⚠️ Could not verify payment with Meesho right now: ${err.message}`, HTML);
+    }
+});
+
 bot.action(/^cancel_order:(.+)$/, async (ctx) => {
     const orderNum = String((ctx.match as RegExpMatchArray)?.[1] || '');
     if (!orderNum) return;
-    await ctx.answerCbQuery('Cancelling order on Meesho...');
-
-    const sess = activePayments.get(orderNum);
-    if (sess) {
-        if (sess.pollInterval) {
-            clearInterval(sess.pollInterval);
-        }
-        activePayments.delete(orderNum);
-
-        // 1. Report failure to Meesho backend: POST /api/2.0/order/failure
-        try {
-            console.log(`Sending /api/2.0/order/failure for order ${orderNum}...`);
-            await axios.post('https://prod.meeshoapi.com/api/2.0/order/failure', {
-                pre_order_id: -1,
-                order_num: orderNum,
-                cart_session: sess.cartSession,
-                user_id: sess.userId
-            }, { headers: sess.headers, timeout: 8000 });
-            console.log(`✅ Order failure reported to Meesho for ${orderNum}`);
-        } catch (failErr: any) {
-            console.log('Order failure call notice:', failErr.response?.data || failErr.message);
-        }
-
-        // 2. Report payment status update: POST /api/1.0/preorders/payments/status
-        try {
-            await axios.post('https://prod.meeshoapi.com/api/1.0/preorders/payments/status', {
-                pre_order_id: -1,
-                is_selling_to_customer: false,
-                order_num: orderNum,
-                retry_in_sec: 5,
-                cart_session: sess.cartSession,
-                user_id: sess.userId
-            }, { headers: sess.headers, timeout: 8000 });
-        } catch { }
-    }
-
-    // 3. Update orders.json record
-    try {
-        if (fs.existsSync('orders.json')) {
-            const raw = fs.readFileSync('orders.json', 'utf8');
-            let orders = JSON.parse(raw);
-            orders = orders.map((o: any) => {
-                if (o.orderNum === orderNum) {
-                    return { ...o, status: 'CANCELLED_BY_USER' };
-                }
-                return o;
-            });
-            fs.writeFileSync('orders.json', JSON.stringify(orders, null, 2));
-        }
-    } catch { }
-
-    await ctx.reply(
-        `❌ <b>Order #${orderNum} Cancelled!</b>\n\n` +
-        `The payment request was terminated on Meesho.\n` +
-        `Send /order anytime to start a new order.`,
-        HTML
-    );
+    await cancelMeeshoOrder(ctx, orderNum);
 });
 
 bot.launch().then(() => console.log('🤖 Meesho Bot is up and running!'));

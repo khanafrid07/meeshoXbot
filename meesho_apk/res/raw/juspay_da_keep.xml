@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources
+    xmlns:tools="http://schemas.android.com/tools"
+    tools:keep="@drawable/checkbox,@drawable/checkbox1,@drawable/noupiapp,@drawable/juspay,@drawable/juspay_icon,@drawable/juspay_logo_blue,@drawable/juspay_safe,@drawable/ic_back_arrow,@drawable/bank_axis_name,@drawable/bank_icici_name,@drawable/eye_hide_grey,@drawable/eye_show_grey,@drawable/juspay_arrow_up,@drawable/juspay_cross,@drawable/juspay_info,@drawable/juspay_safe_grey,@drawable/juspay_safe_logo,@drawable/white_arrow_right,@drawable/loader" />

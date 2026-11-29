@@ -1,0 +1,18 @@
+HTTP/2.0 200 
+content-type: application/json
+x-envoy-upstream-service-time: 4
+content-length: 1545
+expires: Wed, 25 Nov 2026 12:53:16 GMT
+cache-control: max-age=0, no-cache, no-store
+pragma: no-cache
+date: Wed, 25 Nov 2026 12:53:16 GMT
+vary: Accept-Encoding
+server-timing: cdn-cache; desc=MISS
+server-timing: edge; dur=84
+server-timing: origin; dur=72
+alt-svc: h3=":443"; ma=93600
+x-cdn: akamai
+strict-transport-security: max-age=86400 ; includeSubDomains ; preload
+server-timing: ak_p; desc="1795611196004_1739478446_41271555_15604_8008_35_0_15";dur=1
+
+{"surgical_first_order_discount_v3":{"animation":{"cross_icon":"https://images.meesho.com/files/headless/Cross.lottie","fod_tag_pdp":"https://images.meesho.com/images/marketing/1739880694781.lottie","home_page":"https://images.meesho.com/images/marketing/1752660878866.lottie","top_banner_plp":"https://images.meesho.com/images/marketing/1752666688575.lottie"},"enabled":true,"offer":{"max_offer_value":170,"offer_duration":3,"offer_subtitle":"on 1st order","offer_text":"₹170 OFF","offer_title":"Upto","banner_stamp_text":"APPLIED","tag_text":"Discount Applied","tick_image_url":"https://images.meesho.com/images/marketing/1753861078590.png","full_screen_animation":{"offer_text":"₹170 OFF","offer_title":"Upto","offer_subtitle":"on 1st order"}},"daily_sunset_enabled":true,"home_page_top_banner_url":"https://images.meesho.com/images/marketing/1752478788623.png","hp_top_banner_enabled":true,"is_cart_banner_visible":false,"is_dynamic":true,"offer_bucket":170,"pdp_config":{"discount_tag_animation_enabled":true,"discount_tag_url":"https://images.meesho.com/images/marketing/1739882304812.png","full_screen_animation_enabled":true,"price_animation_enabled":true},"plp_enabled":{"discount_tag_animation_enabled":true,"discount_tag_animation_url":"https://images.meesho.com/images/marketing/1752492628187.lottie","discount_tag_url":"https://images.meesho.com/images/marketing/1739882320104.png","fod_tag":true,"price_animation_enabled":true,"top_banner":true,"top_banner_url":"https://images.meesho.com/images/marketing/1752585617452.png"}}}

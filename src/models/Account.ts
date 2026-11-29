@@ -12,7 +12,11 @@ export interface IAccount extends Document {
     instanceId?: string;
     appSessionId?: string;
     gaid?: string;
+    shieldSessionId?: string;
+    identity?: any;
     uToken?: string;
+    boundOffer?: any;
+    bucketText?: string;
     orderCount?: number;
     isActive: boolean;
     lastUsedAt?: Date;
@@ -29,11 +33,15 @@ const AccountSchema = new Schema<IAccount>(
         name: { type: String, default: '' },
         xo: { type: String, required: true },
         ox: { type: String, default: '' },
-        authorization: { type: String, default: '32c4d8137cn9eb493a1921f203173080' },
+        authorization: { type: String, default: '' },
         instanceId: { type: String, default: '' },
         appSessionId: { type: String, default: '' },
         gaid: { type: String, default: '' },
+        shieldSessionId: { type: String, default: '' },
+        identity: { type: Schema.Types.Mixed },
         uToken: { type: String, default: '' },
+        boundOffer: { type: Schema.Types.Mixed },
+        bucketText: { type: String, default: '' },
         orderCount: { type: Number, default: 0 },
         isActive: { type: Boolean, default: false },
         lastUsedAt: { type: Date, default: Date.now }

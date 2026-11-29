@@ -1,4 +1,5 @@
 import fs from 'fs';
+import { createHash, randomUUID } from 'crypto';
 import mongoose from 'mongoose';
 import { AccountModel } from './models/Account.js';
 
@@ -20,8 +21,13 @@ export interface StoredAccount {
     appSessionId?: string | undefined;
     app_session_id?: string | undefined;
     gaid?: string | undefined;
+    shieldSessionId?: string | undefined;
+    shield_session_id?: string | undefined;
+    identity?: any;
     uToken?: string | undefined;
     u_token?: string | undefined;
+    boundOffer?: any;
+    bucketText?: string | undefined;
     orderCount?: number | undefined;
     isActive: boolean;
     lastUsedAt?: string | Date | undefined;
@@ -31,13 +37,58 @@ export function isMongoConnected(): boolean {
     return mongoose.connection.readyState === 1;
 }
 
+export interface UnpackedXo {
+    token: string;
+    jwt: string;
+    instanceId: string;
+    userId: number | null;
+}
+
+export function unpackXo(xo: string): UnpackedXo | null {
+    if (!xo || typeof xo !== 'string') return null;
+    try {
+        const parts = xo.split('.');
+        if (parts.length >= 2 && parts[1]) {
+            const body = JSON.parse(Buffer.from(parts[1], 'base64').toString('utf8'));
+            let instanceId = '';
+            let userId: number | null = null;
+            if (body.jwt) {
+                const jwtParts = body.jwt.split('.');
+                if (jwtParts.length >= 2 && jwtParts[1]) {
+                    const jwtPayload = JSON.parse(Buffer.from(jwtParts[1], 'base64').toString('utf8'));
+                    instanceId = jwtPayload['https://meesho.com/instance_id'] || '';
+                    if (jwtPayload['https://meesho.com/user_id']) {
+                        userId = Number(jwtPayload['https://meesho.com/user_id']);
+                    }
+                }
+            }
+            return {
+                token: body.xo || '',
+                jwt: body.jwt || '',
+                instanceId,
+                userId
+            };
+        }
+    } catch { }
+    return null;
+}
+
 export function normalizeAccount(d: any): StoredAccount {
-    const uid = Number(d.user_id || d.userId);
+    const unpacked = d.xo ? unpackXo(d.xo) : null;
+    const uid = Number(d.user_id || d.userId || unpacked?.userId || 0);
     const rawPh = String(d.phone || d.mobile || uid).replace(/^\++/, '+');
     const cleanMob = rawPh.replace(/^\+91|^91|\+/, '');
-    const instId = d.instance_id || d.instanceId || '';
+    const clean10Source = String(d.mobile || d.phone || '').replace(/\D/g, '');
+    const clean10 = clean10Source.length >= 10 ? clean10Source.slice(-10) : '';
+    const instId = unpacked?.instanceId || d.instance_id || d.instanceId || '';
     const sessId = d.app_session_id || d.appSessionId || '';
-    const uTok = d.u_token || d.uToken || '';
+    const shieldId = d.shield_session_id || d.shieldSessionId || d.identity?.shield_session_id || '';
+    const gaid = d.gaid || d.identity?.gaid || '';
+    // Always rebuild u-token as base64("+91" + 10 digits) when phone/mobile is valid, avoiding stale 10-digit tokens
+    const uTok = clean10 ? Buffer.from(`+91${clean10}`).toString('base64') : (d.u_token || d.uToken || '');
+    const effectiveAuth = d.authorization || '32c4d8137cn9eb493a1921f203173080';
+    const boundOffer = d.bound_offer || d.boundOffer || undefined;
+    const bucketText = d.bucket_text || d.bucketText || (boundOffer?.text ? `${boundOffer.text} on 1st order` : undefined);
 
     return {
         ...d,
@@ -46,12 +97,19 @@ export function normalizeAccount(d: any): StoredAccount {
         mobile: cleanMob,
         userId: uid,
         user_id: uid,
+        authorization: effectiveAuth,
         instanceId: instId,
         instance_id: instId,
         appSessionId: sessId,
         app_session_id: sessId,
+        gaid,
+        shieldSessionId: shieldId,
+        shield_session_id: shieldId,
+        identity: d.identity || undefined,
         uToken: uTok,
         u_token: uTok,
+        boundOffer,
+        bucketText,
         orderCount: Number(d.orderCount || d.order_count || 0),
         name: d.name || rawPh,
         isActive: !!d.isActive,
@@ -61,11 +119,28 @@ export function normalizeAccount(d: any): StoredAccount {
 
 // Local File Helpers (Fallback when Mongo is offline or connecting)
 function loadLocalAccounts(): StoredAccount[] {
+    let modified = false;
+    let list: StoredAccount[] = [];
     try {
         if (fs.existsSync(FALLBACK_FILE)) {
             const raw = fs.readFileSync(FALLBACK_FILE, 'utf8');
             const arr = JSON.parse(raw) || [];
-            return arr.map(normalizeAccount);
+            list = arr.map((item: any) => {
+                const norm = normalizeAccount(item);
+                if (
+                    item.authorization === '32c4d8137cn9eb493a1921f203173080' ||
+                    item.instanceId !== norm.instanceId ||
+                    item.uToken !== norm.uToken ||
+                    item.u_token !== norm.u_token
+                ) {
+                    modified = true;
+                }
+                return norm;
+            });
+            if (modified) {
+                saveLocalAccounts(list);
+            }
+            return list;
         }
     } catch { }
     // If active session exists, import it as first account
@@ -81,11 +156,12 @@ function loadLocalAccounts(): StoredAccount[] {
                     name: `+${String(act.phone || act.mobile || act.user_id || act.userId).replace(/^\++/, '')}`,
                     xo: act.xo,
                     ox: act.ox || '',
-                    authorization: act.authorization || '32c4d8137cn9eb493a1921f203173080',
+                    authorization: act.authorization,
                     instanceId: act.instance_id || act.instanceId || '',
                     appSessionId: act.app_session_id || act.appSessionId || '',
                     gaid: act.gaid || '',
                     uToken: act.u_token || act.uToken || '',
+                    identity: act.identity || undefined,
                     isActive: true,
                     lastUsedAt: new Date()
                 });
@@ -112,7 +188,13 @@ export async function getAllAccounts(telegramUserId?: number): Promise<StoredAcc
     if (isMongoConnected()) {
         try {
             const query: any = {};
-            if (telegramUserId) query.telegramUserId = telegramUserId;
+            if (telegramUserId) {
+                query.$or = [
+                    { telegramUserId },
+                    { telegramUserId: null },
+                    { telegramUserId: { $exists: false } }
+                ];
+            }
             const docs = await AccountModel.find(query).sort({ lastUsedAt: -1 }).lean();
             if (docs.length > 0) {
                 return docs.map(normalizeAccount);
@@ -142,12 +224,16 @@ export async function getActiveAccount(telegramUserId?: number): Promise<StoredA
  * Save or update an account from parsed session info.
  */
 export async function saveAccount(accData: any, telegramUserId?: number): Promise<StoredAccount> {
-    const userId = Number(accData.user_id || accData.userId);
+    const effectiveTelegramUserId = telegramUserId || accData.telegramUserId;
+    const unpacked = accData.xo ? unpackXo(accData.xo) : null;
+    const userId = Number(accData.user_id || accData.userId || unpacked?.userId || 0);
     const rawPhone = String(accData.phone || accData.mobile || userId).replace(/^\++/, '+');
     const cleanMobile = rawPhone.replace(/^\+91|^91|\+/, '');
+    const instId = unpacked?.instanceId || accData.instance_id || accData.instanceId || '';
+    const effectiveAuth = accData.authorization || '32c4d8137cn9eb493a1921f203173080';
 
     const accountObj: StoredAccount = normalizeAccount({
-        telegramUserId,
+        telegramUserId: effectiveTelegramUserId,
         phone: rawPhone,
         mobile: cleanMobile,
         userId,
@@ -155,14 +241,19 @@ export async function saveAccount(accData: any, telegramUserId?: number): Promis
         name: accData.name || rawPhone,
         xo: accData.xo,
         ox: accData.ox || '',
-        authorization: accData.authorization || '32c4d8137cn9eb493a1921f203173080',
-        instanceId: accData.instance_id || accData.instanceId || '',
-        instance_id: accData.instance_id || accData.instanceId || '',
+        authorization: effectiveAuth,
+        instanceId: instId,
+        instance_id: instId,
         appSessionId: accData.app_session_id || accData.appSessionId || '',
         app_session_id: accData.app_session_id || accData.appSessionId || '',
-        gaid: accData.gaid || '',
+        gaid: accData.gaid || accData.identity?.gaid || '',
+        shieldSessionId: accData.shield_session_id || accData.shieldSessionId || accData.identity?.shield_session_id || '',
+        shield_session_id: accData.shield_session_id || accData.shieldSessionId || accData.identity?.shield_session_id || '',
+        identity: accData.identity || undefined,
         uToken: accData.u_token || accData.uToken || '',
         u_token: accData.u_token || accData.uToken || '',
+        boundOffer: accData.bound_offer || accData.boundOffer,
+        bucketText: accData.bucket_text || accData.bucketText || (accData.bound_offer?.text ? `${accData.bound_offer.text} on 1st order` : undefined),
         isActive: true,
         lastUsedAt: new Date()
     });
@@ -176,7 +267,7 @@ export async function saveAccount(accData: any, telegramUserId?: number): Promis
             const saved = await AccountModel.findOneAndUpdate(
                 { userId, ...(telegramUserId ? { telegramUserId } : {}) },
                 { $set: accountObj },
-                { upsert: true, new: true }
+                { upsert: true, returnDocument: 'after' }
             ).lean();
             // Also keep local sync
             const locals = loadLocalAccounts().filter(a => a.userId !== userId);
@@ -218,7 +309,7 @@ export async function switchActiveAccount(userId: number, telegramUserId?: numbe
             const updated = await AccountModel.findOneAndUpdate(
                 { userId },
                 { isActive: true, lastUsedAt: new Date() },
-                { new: true }
+                { returnDocument: 'after' }
             ).lean();
             if (updated) {
                 const norm = normalizeAccount(updated);
@@ -302,4 +393,97 @@ export async function incrementAccountOrderCount(userId: number): Promise<void> 
             }
         }
     } catch { }
+}
+
+/**
+ * Decrement the order count for an account when an order is cancelled.
+ */
+export async function decrementAccountOrderCount(userId: number): Promise<void> {
+    if (isMongoConnected()) {
+        try {
+            await AccountModel.updateOne({ userId, orderCount: { $gt: 0 } }, { $inc: { orderCount: -1 } });
+        } catch (err: any) {
+            console.error('Mongo decrementAccountOrderCount error:', err.message);
+        }
+    }
+    const locals = loadLocalAccounts();
+    for (const a of locals) {
+        if (a.userId === userId && (a.orderCount || 0) > 0) {
+            a.orderCount = (a.orderCount || 0) - 1;
+        }
+    }
+    saveLocalAccounts(locals);
+    try {
+        if (fs.existsSync('src/session_active.json')) {
+            const raw = fs.readFileSync('src/session_active.json', 'utf8');
+            const data = JSON.parse(raw);
+            if (Number(data.user_id || data.userId) === userId && (data.orderCount || 0) > 0) {
+                data.orderCount = (data.orderCount || 0) - 1;
+                fs.writeFileSync('src/session_active.json', JSON.stringify(data, null, 2));
+            }
+        }
+    } catch { }
+}
+
+/**
+ * Find an account by user ID, phone, or mobile number.
+ */
+export async function findAccount(queryKey: string | number, telegramUserId?: number): Promise<StoredAccount | null> {
+    const list = await getAllAccounts(telegramUserId);
+    const keyStr = String(queryKey).replace(/\D/g, '');
+    const numKey = Number(queryKey);
+    return list.find(a =>
+        (numKey > 0 && (a.userId === numKey || a.user_id === numKey)) ||
+        (keyStr && (String(a.phone).replace(/\D/g, '').endsWith(keyStr) || String(a.mobile || '').endsWith(keyStr)))
+    ) || null;
+}
+
+/**
+ * Format account session into the standard Meesho Auth JSON format.
+ */
+export function formatSessionForExport(acc: StoredAccount | any): any {
+    const rawPhone = String(acc.phone || acc.mobile || '').replace(/^\++/, '+');
+    const cleanMobile = rawPhone.replace(/\D/g, '').slice(-10);
+    const userId = Number(acc.user_id || acc.userId || 0);
+    const instId = acc.instance_id || acc.instanceId || acc.identity?.instance_id || '';
+    const gaid = acc.gaid || acc.identity?.gaid || '';
+
+    // If identity exists, ensure fields are complete
+    let identity = acc.identity;
+    if (!identity) {
+        identity = {
+            instance_id: instId,
+            gaid: gaid,
+            android_id: acc.identity?.android_id || createHash('md5').update(`android_${userId}`).digest('hex').slice(0, 16),
+            media_id: acc.identity?.media_id || createHash('sha256').update(`media_${userId}`).digest('hex'),
+            app_session_id: acc.app_session_id || acc.appSessionId || randomUUID(),
+            make: "Vivo",
+            model: "Y28 5G",
+            build: "UP1A.231005.007",
+            android: "14",
+            dalvik_ua: "Dalvik/2.1.0 (Linux; U; Android 14; Y28 5G Build/UP1A.231005.007) otplesssdk",
+            connection_type: "MOBILE",
+            carrier: "Airtel",
+            screen_width: 1080,
+            screen_height: 2388,
+            screen_dpi: 400,
+            fcm_token: acc.identity?.fcm_token || acc.fcm_token || "",
+            xff: acc.identity?.xff || "49.36.16.40",
+            anon_xo: acc.identity?.anon_xo || "",
+            _referral_done: true,
+            gender: "Male",
+            age_group: "0-18"
+        };
+    }
+
+    return {
+        mobile: cleanMobile,
+        user_id: userId,
+        phone: rawPhone.startsWith('+') ? rawPhone : `+91${cleanMobile}`,
+        xo: acc.xo || '',
+        ox: acc.ox || '',
+        instance_id: instId,
+        gaid: gaid,
+        identity
+    };
 }

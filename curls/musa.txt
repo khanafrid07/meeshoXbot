@@ -1,0 +1,1 @@
+curl -H 'user-agent: Dalvik/2.1.0 (Linux; U; Android 12; Oppo A37 Build/SQ3A.220705.004)' --compressed -H 'priority: u=1, i' 'https://images.meesho.com/images/products/237865293/updcp.webp?width=128'

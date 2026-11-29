@@ -1,0 +1,40 @@
+syntax = "proto3";
+
+import "google/protobuf/timestamp.proto";
+import "catalog_views_report.proto";
+import "google/protobuf/any.proto";
+
+package com.meesho.data.events.widget_views_report.v1;
+
+option java_outer_classname = "WidgetViewsReportProto";
+
+message WidgetViewsReport {
+  optional int32 widget_ids = 1;
+  optional int32 widget_group_ids = 2;
+  optional com.meesho.data.events.catalog_views_report.v1.Screens screens = 3;
+  optional int32 widget_screen_ids = 4;
+  optional google.protobuf.Timestamp timestamps = 5;
+  optional string session_ids = 6;
+  optional com.meesho.data.events.catalog_views_report.v1.Screens source_screens = 7;
+  optional int32 widget_indexes = 8;
+  optional int32 product_ids = 9;
+  optional int32 catalog_ids = 10;
+  optional int64 campaign_ids = 11;
+  map<string, string> ac_data = 12;
+  optional bool is_ad_widget = 13;
+  optional int32 lc_stream_ids = 14;
+  optional string widget_group_titles = 15;
+  optional string themes = 16;
+  optional int32 widget_group_position = 17;
+  optional com.meesho.data.events.catalog_views_report.v1.Screens origins = 18;
+  map<string,string> origin_metadatas = 19;
+  optional string widget_session_id = 20;
+  optional com.meesho.data.events.catalog_views_report.v1.Screens primary_real_estates = 21;
+  optional int32 widget_group_parent_product_id = 22;
+  optional int64 widget_group_parent_catalog_id = 23;
+
+  google.protobuf.Any headers = 24;
+
+  optional string sections = 25;
+  repeated string search_context_metadatas = 26;
+}

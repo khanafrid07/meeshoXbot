@@ -1,0 +1,42 @@
+syntax = "proto3";
+
+import "google/protobuf/timestamp.proto";
+import "google/protobuf/any.proto";
+
+package com.meesho.data.events.notification_delivered.v1;
+
+option java_outer_classname = "NotificationDeliveredProto";
+
+message NotificationDelivered {
+
+    // Event - Specific Properties
+
+    optional google.protobuf.Timestamp timestamp = 1;
+    optional int32 campaign_id = 2;
+    optional string notification_id = 3;
+    optional string source = 4;
+    optional string open_screen = 5;
+    optional int64 catalog_id = 6;
+    optional int64 collection_id = 7;
+    optional string image_url = 8;
+    optional string notification_title = 9;
+    optional string notification_message = 10;
+    optional string notification_channel = 11;
+    optional bool notification_channel_exists = 12;
+    optional bool notification_channel_enabled = 13;
+    optional string template_name = 14;
+    optional int32 notification_priority = 15;
+    optional int32 notification_original_priority = 16;
+    optional string notification_sent_time = 17;
+    optional int32 notification_ttl = 18;
+    optional string notification_destination = 19;
+    optional bool notification_sonic_enabled = 20;
+    optional string notification_dedup_key = 21;
+    optional string payload = 22;
+    optional string group_id = 23;
+    optional bool is_notification_summary = 24;
+    optional string notification_sub_text = 25;
+    optional bool are_notification_enabled = 26;
+
+    google.protobuf.Any headers = 27;
+}

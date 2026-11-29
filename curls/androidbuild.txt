@@ -1,0 +1,1 @@
+curl -H 'user-agent: Cronet' --compressed -H 'priority: u=1, i' https://checkout-webviews.meesho.com/mcheckout-android/build/webview-assets-manifest.json

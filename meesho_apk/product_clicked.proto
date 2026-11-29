@@ -1,0 +1,93 @@
+syntax = "proto3";
+
+package com.meesho.data.events.product_clicked.v1;
+
+import "catalog_views_report.proto";
+import "google/protobuf/any.proto";
+
+option java_outer_classname = "ProductClickedProto";
+
+message ProductClicked {
+  optional int64 product_id = 1;
+  optional string product_name = 2;
+  optional int32 product_price = 3;
+  optional int32 product_shipping_charges = 4;
+  optional int32 product_discount = 5;
+  optional int32 product_supplier_id = 6;
+  optional int32 catalog_id = 7;
+  optional string catalog_name = 8;
+  optional string origin_metadata_search_session_id = 9;
+  optional int32 catalog_position = 10;
+  map<string, string> catalog_tracking = 11;
+  optional string cod_price = 12;
+  optional string pp_price = 13;
+  optional string bnpl_price = 14;
+  optional string pricing_metadata = 15;
+  optional bool su_enabled = 16;
+  optional bool express_delivery = 17;
+  optional int32 user_pin_code = 18;
+  optional int64 expected_delivery_date_time = 19;
+  optional bool is_mall_verified = 20;
+  optional bool is_ad = 21;
+  optional string ad_type = 22;
+  optional int32 recommendation_variation_id = 23;
+  optional bool is_custom_variation_name_show = 24;
+  optional string return_type_available = 25;
+  optional bool is_real_image_swap_enabled = 26;
+  optional int32 real_image_swap_position = 27;
+  optional bool is_real_image_swap_available = 28;
+  optional bool highlight_enabled_in_pdp = 29;
+  optional bool auto_select_enabled_in_pdp = 30;
+  optional bool highlight_enabled_in_size_chart = 31;
+  optional bool combo_offer_shown = 32;
+  optional com.meesho.data.events.catalog_views_report.v1.Screens previous_screen = 33;
+  optional com.meesho.data.events.catalog_views_report.v1.Screens origin = 34;
+  map<string,string> origin_metadata = 35;
+  optional com.meesho.data.events.catalog_views_report.v1.Screens primary_real_estate = 36;
+  optional bool has_affiliate_commissions = 37;
+  optional string affiliate_commission = 38;
+  optional bool affiliate_deal_shown = 39;
+  repeated int32 available_widget_group_ids = 40;
+  optional string feed_source = 41;
+  optional string reel_quality = 42;
+  optional int64 reel_length = 43;
+  optional int64 hero_reel_id = 44;
+  optional bool is_product_result = 45;
+  optional int64 reel_id = 46;
+  optional string reel_session_id = 47;
+  optional bool is_m3u8 = 48;
+  optional int32 slot_number = 49;
+  optional int32 feed_rank = 50;
+  optional int32 min_shipping_charges = 51;
+  optional int32 discount = 52;
+  optional string original_catalog_id = 53;
+  optional string original_pid = 54;
+  optional string switch_pid = 55;
+  optional string product_type = 56;
+  optional string format = 57;
+  optional int32 starting_price = 58;
+  optional int32 collection_id = 59;
+  optional int32 similar_catalog_initial_catalog_id = 60;
+  optional string catalog_type = 61;
+  optional float catalog_rating = 62;
+
+  google.protobuf.Any headers = 63;
+
+  optional int32 pav_initial_catalog_id = 64;
+  optional int32 pav_previous_catalog_id = 65;
+  optional bool is_from_sdui_feed = 66;
+  optional bool has_affiliate_creator = 69;
+  optional string candidate_metadata = 67;
+  optional string feed_metadata = 68;
+  optional string affiliate_creator_discount = 70;
+  optional string product_opened_from = 71;
+  optional int32 sscat_id = 72;
+  optional bool is_oos = 73;
+  optional bool is_high_asp_verified = 74;
+  optional int32 reviews_filter_options_count = 75;
+  optional string sscat_name = 76;
+  optional int32 prepaid_discount = 77;
+  optional int32 number_of_total_pills = 78;
+  optional string type = 79;
+  optional int32 parent_position = 80;
+}
