@@ -300,7 +300,7 @@ async function sendOtplessDeviceEvent(device: DeviceSession, tsId: string, inId:
     } catch { }
 }
 
-export async function requestLoginOtp(phoneNumber: string, existingDevice?: DeviceSession): Promise<RequestOtpResult> {
+export async function requestLoginOtp(phoneNumber: string, existingDevice?: DeviceSession, deferFod = false): Promise<RequestOtpResult> {
     const device = existingDevice || generateDeviceSession();
     try {
         // Step -1: Generate fresh Shield Fraud SDK session on Indian IP if not already present
@@ -337,10 +337,11 @@ export async function requestLoginOtp(phoneNumber: string, existingDevice?: Devi
             });
         } catch { }
 
-        // Step 1: Prime Anonymous FOD
+        // Step 1: Prime Anonymous FOD (skipped when deferFod=true so Order #1 COD has no FOD)
+        if (!deferFod) {
         try {
             const authenticFodPayload = {
-                offer_bucket: "170",
+                offer_bucket: "",
                 from_language_modal: false,
                 brand: device.identity?.make || "Vivo",
                 manufacturer: device.identity?.make || "Vivo",
@@ -356,7 +357,7 @@ export async function requestLoginOtp(phoneNumber: string, existingDevice?: Devi
                 installer_package: "com.android.vending"
             };
             const resFod = await axios.post('https://prod.meeshoapi.com/api/1.0/anonymous/fod-personalisation', authenticFodPayload, {
-                headers: { ...anonBase, 'user-agent': 'Cronet', 'priority': 'u=1, i' },
+                headers: { ...anonBase, 'user-agent': 'okhttp/4.9.0' },
                 timeout: 6000
             });
             const offer = resFod.data?.surgical_first_order_discount_v3?.offer;
@@ -366,6 +367,9 @@ export async function requestLoginOtp(phoneNumber: string, existingDevice?: Devi
             console.log('✅ Dynamic Anonymous FOD primed:', offer?.offer_text || resFod.data?.surgical_first_order_discount_v3?.offer_bucket || null);
         } catch (e: any) {
             console.log('Anonymous FOD prime notice:', e.response?.data || e.message);
+        }
+        } else {
+            console.log('⏭️ Skipping anonymous FOD priming (deferFod=true for COD warmup)');
         }
 
         // Step 2: OTPLess SDK (v1.3.3) — /v2/state + /v3/lp/user/transaction/intent/{state}
@@ -423,6 +427,9 @@ export async function requestLoginOtp(phoneNumber: string, existingDevice?: Devi
 
         // Step 2b: POST /v3/lp/user/transaction/intent/{state} (exact match to curls/otptra.txt)
         const deviceInfoStr = JSON.stringify(deviceInfoObj);
+        const androidApiMap: Record<string, string> = { '14': '34', '13': '33', '12': '32' };
+        const androidApiLevel = androidApiMap[String(prof?.android || '14')] || '32';
+        const isMobileConn = String(prof?.connection_type || 'MOBILE').toUpperCase() === 'MOBILE';
         const otplessInitRes = await axios.post(
             `https://user-auth.otpless.app/v3/lp/user/transaction/intent/${state}`,
             {
@@ -434,7 +441,7 @@ export async function requestLoginOtp(phoneNumber: string, existingDevice?: Devi
                     appInfo: JSON.stringify({
                         platform: 'android',
                         manufacturer: prof?.make || 'Vivo',
-                        androidVersion: '32',
+                        androidVersion: androidApiLevel,
                         packageName: 'com.meesho.supply',
                         model: prof?.model || 'Y28 5G',
                         appSignature: 'oBcOM6bXKNcqouiPFcR1ur60Z6myTuVIDNSNWuKOlzU',
@@ -453,8 +460,8 @@ export async function requestLoginOtp(phoneNumber: string, existingDevice?: Devi
                         tsId,
                         isSilentAuthSupported: 'true',
                         isWebAuthnSupported: 'true',
-                        isCellularDataEnabled: 'false',
-                        secureDetail: { simDetail: { currentTransportType: 'WiFi', isSimInserted: 'false' } }
+                        isCellularDataEnabled: isMobileConn ? 'true' : 'false',
+                        secureDetail: { simDetail: { currentTransportType: isMobileConn ? 'Cellular' : 'WiFi', isSimInserted: isMobileConn ? 'true' : 'false' } }
                     }),
                     deviceInfo: deviceInfoStr,
                     deviceIdInfo: JSON.stringify({
@@ -464,7 +471,7 @@ export async function requestLoginOtp(phoneNumber: string, existingDevice?: Devi
                     })
                 }),
                 triggerWebauthn: false,
-                telephonyInfo: { isMobileDataOn: false, hasReadPhoneStatePermission: false, all: [{}] },
+                telephonyInfo: { isMobileDataOn: isMobileConn, hasReadPhoneStatePermission: false, all: [{}] },
                 clientMetaData: JSON.stringify({ tid: 'aolplendcndhshdd' }),
                 asId: '',
                 isViSnaWhitelisted: true,
@@ -552,7 +559,8 @@ export async function activateUserSession(
     userId: number,
     xo: string,
     ox: string,
-    phone: string
+    phone: string,
+    deferFod = false
 ): Promise<string> {
     const rawDigits = phone.replace(/\D/g, '').slice(-10);
     // Real Meesho app sends u-token as base64("+91" + 10digits), e.g. base64("+918174029572") = "KzkxODE3NDAyOTU3Mg=="
@@ -580,14 +588,21 @@ export async function activateUserSession(
         } catch { }
     }
 
-    // Step 1b: Register fresh EC P-256 device-auth public key (Matches curls/devicereg.txt)
+    // Step 1b: Register fresh EC P-256 device-auth public key (Matches 30.2 capture)
     try {
         const { publicKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
         const spkiBase64 = (publicKey.export({ type: 'spki', format: 'der' }) as Buffer).toString('base64');
+        const deviceRegHeaders: Record<string, string> = {
+            ...headers,
+            'user-agent': 'Cronet',
+            'priority': 'u=1, i'
+        };
+        delete deviceRegHeaders['app-fcm-token'];
+        delete deviceRegHeaders['app-gaid'];
         await axios.post(
             'https://prod.meeshoapi.com/api/v1/auth/device-auth/register/device',
             { public_key: spkiBase64, user_id: userId },
-            { headers, timeout: 6000 }
+            { headers: deviceRegHeaders, timeout: 6000 }
         );
         console.log('✅ Device-auth EC P-256 key registered for user:', userId);
     } catch (e: any) {
@@ -622,7 +637,8 @@ export async function activateUserSession(
         }
     } catch { }
 
-    // Step 3: Bind & Activate Natural First Order Discount for the new user ID (exact match to curls/fod1.txt & meshx.txt)
+    // Step 3: Bind & Activate Natural First Order Discount (skipped when deferFod=true for COD warmup)
+    if (!deferFod) {
     try {
         const fodRes = await axios.post(
             'https://prod.meeshoapi.com/api/1.0/fod-personalisation',
@@ -635,9 +651,8 @@ export async function activateUserSession(
             {
                 headers: {
                     ...headers,
-                    'user-agent': 'Cronet',
-                    'accept-encoding': 'gzip, deflate',
-                    'priority': 'u=1, i'
+                    'user-agent': 'okhttp/4.9.0',
+                    'accept-encoding': 'gzip, deflate'
                 },
                 timeout: 6000
             }
@@ -668,6 +683,10 @@ export async function activateUserSession(
                 fodConfirmed = true;
             }
         } catch { }
+    }
+    } else {
+        assignedBucketText = '⏳ FOD Deferred (Ready for Non-FOD COD Warmup #1)';
+        console.log('⏭️ Skipping logged-in FOD personalisation (deferFod=true for COD warmup)');
     }
 
     // Step 5: Growth Experimentation & Home Page Handshake (Matches exact Android capture)
@@ -712,7 +731,8 @@ export async function verifyLoginOtp(
     requestId: string,
     otp: string,
     device: DeviceSession,
-    telegramUserId?: number
+    telegramUserId?: number,
+    deferFod = false
 ): Promise<VerifyOtpResult> {
     try {
         // Determine if we have an otplessSession stored on the device (passed via requestId field)
@@ -872,7 +892,10 @@ export async function verifyLoginOtp(
         }
 
         const res = await axios.post('https://prod.meeshoapi.com/api/2.0/user/login', loginBody, {
-            headers,
+            headers: {
+                ...headers,
+                'user-agent': 'okhttp/4.9.0'
+            },
             timeout: 10000
         });
 
@@ -890,8 +913,8 @@ export async function verifyLoginOtp(
         const ox = data.xoox.ox || '';
         const isNew = Boolean(data.user.new);
 
-        // Run full post-login activation handshake (Configs, FOD, Home Feed)
-        const assignedBucketText = await activateUserSession(device, userId, xo, ox, phone);
+        // Run full post-login activation handshake (Configs, FOD unless deferred, Home Feed)
+        const assignedBucketText = await activateUserSession(device, userId, xo, ox, phone, deferFod);
 
         // Save Account into Database / Local Storage
         const clean10 = phone.replace(/\D/g, '').slice(-10);

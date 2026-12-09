@@ -2,4 +2,12 @@ node_modules/
 dist/
 .env
 *.log
+orders.json
+pending_payments.json
+session*.json
+src/session*.json
+src/accounts_store.json
+5_*.json
+curls/
+
 

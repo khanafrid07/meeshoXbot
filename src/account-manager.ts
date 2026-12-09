@@ -484,6 +484,7 @@ export function formatSessionForExport(acc: StoredAccount | any): any {
         ox: acc.ox || '',
         instance_id: instId,
         gaid: gaid,
+        shield_session_id: acc.shield_session_id || acc.shieldSessionId || '',
         identity
     };
 }

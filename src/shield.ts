@@ -68,8 +68,13 @@ export interface ShieldDeviceInfo {
  * (uses axios.defaults.httpsAgent so traffic routes through Indian proxy if configured).
  * Returns the 32-char hex shield-session-id, or '' if Shield registration fails.
  */
-export async function generateShieldSession(deviceInfo?: ShieldDeviceInfo): Promise<string> {
-    const sessionId = crypto.randomUUID().replace(/-/g, '');
+export async function generateShieldSession(
+    deviceInfo?: ShieldDeviceInfo,
+    existingSessionId?: string,
+    screenName?: string
+): Promise<string> {
+    const sessionId = existingSessionId || crypto.randomUUID().replace(/-/g, '');
+    const resolvedScreenName = screenName || 'sdk_install';
     const ts = Date.now();
     const make = deviceInfo?.make || 'Vivo';
     const model = deviceInfo?.model || 'Y28 5G';
@@ -101,6 +106,8 @@ export async function generateShieldSession(deviceInfo?: ShieldDeviceInfo): Prom
         const screenW = deviceInfo?.screen_width || 1080;
         const screenH = deviceInfo?.screen_height || 2388;
         const screenDpi = deviceInfo?.screen_dpi || 400;
+        const fallbackHex = crypto.createHash('sha256').update(sessionId).digest('hex');
+        const fallbackUuid = `${fallbackHex.slice(0, 8)}-${fallbackHex.slice(8, 12)}-4${fallbackHex.slice(13, 16)}-8${fallbackHex.slice(17, 20)}-${fallbackHex.slice(20, 32)}`;
         const payloadObj = {
             test: false,
             SITE_ID: SHIELD_SITE_ID,
@@ -151,11 +158,11 @@ export async function generateShieldSession(deviceInfo?: ShieldDeviceInfo): Prom
                 package_name: 'com.meesho.supply',
                 suspicious_cloner_behaviour: false
             }),
-            event_name: 'sdk_install',
-            SCREEN_NAME: 'sdk_install',
-            DEVICE_UUID: deviceInfo?.android_id || crypto.randomBytes(8).toString('hex'),
-            IDFA: deviceInfo?.gaid || crypto.randomUUID(),
-            DRM_ID: deviceInfo?.media_id || crypto.randomBytes(32).toString('hex')
+            event_name: resolvedScreenName,
+            SCREEN_NAME: resolvedScreenName,
+            DEVICE_UUID: deviceInfo?.android_id || fallbackHex.slice(0, 16),
+            IDFA: deviceInfo?.gaid || fallbackUuid,
+            DRM_ID: deviceInfo?.media_id || fallbackHex
         };
 
         const encryptedData = encryptShieldPayload(JSON.stringify(payloadObj));
@@ -170,9 +177,13 @@ export async function generateShieldSession(deviceInfo?: ShieldDeviceInfo): Prom
         });
 
         const intel = res.data?.result?.device_intelligence;
-        console.log(
-            `🛡️ Shield session registered: ${sessionId} | score=${intel?.device_score ?? '?'} | tampered=${res.data?.result?.is_payload_tampered}`
-        );
+        if (existingSessionId || !intel) {
+            console.log(`🛡️ Shield session refreshed: ${sessionId} (status=${res.status})`);
+        } else {
+            console.log(
+                `🛡️ Shield session registered: ${sessionId} | score=${intel?.device_score ?? '?'} | tampered=${res.data?.result?.is_payload_tampered}`
+            );
+        }
         return res.data?.result?.session_id || sessionId;
     } catch (err: any) {
         console.log('⚠️ Shield registration notice:', err.response?.status, JSON.stringify(err.response?.data || err.message));
@@ -212,7 +223,7 @@ export async function sendShieldAttributes(
         } catch { }
 
         const bodyObj = {
-            test: 0,
+            test: false,
             screen_name: screenName,
             site_id: SHIELD_SITE_ID,
             session_id: sessionId,

@@ -7,8 +7,9 @@ import * as fs from 'fs';
 import mongoose from 'mongoose';
 
 import QRCode from 'qrcode';
-import { resolveProduct } from './product-helper.js';
+import { resolveProduct, findCheapestPincodes, type PincodeHub } from './product-helper.js';
 import { generateShieldSession, sendShieldAttributes } from './shield.js';
+import { sendMeeshoEvents, simulateJuspaySDK, simulateAppsFlyer } from './analytics.js';
 import {
     getAllAccounts,
     getActiveAccount,
@@ -24,11 +25,13 @@ import {
 import {
     requestLoginOtp,
     verifyLoginOtp,
+    generateDeviceSession,
     type DeviceSession
 } from './meesho-auth.js';
 import HttpsProxyAgentPkg from 'https-proxy-agent';
 const HttpsProxyAgent = (HttpsProxyAgentPkg as any).HttpsProxyAgent || HttpsProxyAgentPkg;
 import dns from "node:dns";
+import http from "node:http";
 import https from "node:https";
 import net from "node:net";
 dns.setDefaultResultOrder("ipv4first");
@@ -59,7 +62,7 @@ const MONGO_URI = process.env.MONGO_URI || process.env.MONGODB_URI || 'mongodb:/
 
 // Initialize MongoDB connection gracefully in background
 if (MONGO_URI) {
-    mongoose.connect(MONGO_URI, { serverSelectionTimeoutMS: 2000 })
+    mongoose.connect(MONGO_URI, { serverSelectionTimeoutMS: 8000 })
         .then(() => console.log('🍃 Connected to MongoDB Cluster!'))
         .catch(err => console.log('⚠️ MongoDB connection notice (using local sync fallback):', err.message));
 }
@@ -81,12 +84,41 @@ export function parseSessionInput(text: string): any | null {
         .replace(/[‘’]/g, "'");
 
     const trimmed = sanitized.trim();
-    // 1. Try JSON
+    // 1. Try JSON (supports direct object, array, or nested { session/data/account/headers })
     if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
         try {
             const parsed = JSON.parse(trimmed);
-            const acc = Array.isArray(parsed) ? parsed[0] : parsed;
-            if (acc?.xo || acc?.user_id) return acc;
+            const root = Array.isArray(parsed) ? parsed[0] : parsed;
+            const raw = root?.session || root?.data || root?.account || root;
+            if (raw && typeof raw === 'object') {
+                const h = raw.headers && typeof raw.headers === 'object' ? raw.headers : {};
+                const merged: any = { ...raw };
+                if (!merged.xo && (merged.xo_token || h.xo || h.XO)) merged.xo = merged.xo_token || h.xo || h.XO;
+                if (!merged.ox && (merged.ox_token || h.ox || h.OX)) merged.ox = merged.ox_token || h.ox || h.OX;
+                if (!merged.authorization && h.authorization) merged.authorization = h.authorization;
+                if (!merged.user_id && !merged.userId && h['app-user-id']) merged.user_id = Number(h['app-user-id']);
+                if (!merged.instance_id && !merged.instanceId && (merged.instance || h['instance-id'])) merged.instance_id = merged.instance || h['instance-id'];
+                if (!merged.app_session_id && !merged.appSessionId && h['app-session-id']) merged.app_session_id = h['app-session-id'];
+                if (!merged.gaid && (h['app-gaid'] || h['x-gaid'])) merged.gaid = h['app-gaid'] || h['x-gaid'];
+                if (!merged.shield_session_id && !merged.shieldSessionId && h['shield-session-id']) {
+                    merged.shield_session_id = h['shield-session-id'];
+                    merged.shieldSessionId = h['shield-session-id'];
+                }
+                const uTok = merged.u_token || merged.uToken || h['u-token'];
+                if (uTok) {
+                    merged.u_token = uTok;
+                    if (!merged.phone && !merged.mobile) {
+                        try {
+                            const dec = Buffer.from(uTok, 'base64').toString('utf8');
+                            if (/\d{10}/.test(dec)) {
+                                merged.phone = dec;
+                                merged.mobile = dec.replace(/^\+?91/, '');
+                            }
+                        } catch { }
+                    }
+                }
+                if (merged.xo || merged.ox || merged.user_id || merged.userId) return merged;
+            }
         } catch { }
     }
 
@@ -156,6 +188,33 @@ async function loadSavedSession(telegramUserId?: number): Promise<any | null> {
 
 const humanDelay = (minMs = 1500, maxMs = 3000) => new Promise(r => setTimeout(r, minMs + Math.random() * (maxMs - minMs)));
 
+function getApproxCoordsForPincode(pincode: string): { lat: number; long: number } {
+    const pin = String(pincode || '').trim();
+    if (!pin || pin === '272175' || pin.startsWith('272')) return { lat: 26.7120, long: 82.9793 };
+    const p2 = Number(pin.slice(0, 2));
+    if (p2 === 11) return { lat: 28.6139, long: 77.2090 };
+    if (p2 >= 12 && p2 <= 13) return { lat: 28.4595, long: 77.0266 };
+    if (p2 >= 14 && p2 <= 16) return { lat: 30.7333, long: 76.7794 };
+    if (p2 === 17) return { lat: 31.1048, long: 77.1734 };
+    if (p2 >= 18 && p2 <= 19) return { lat: 32.7266, long: 74.8570 };
+    if (p2 >= 20 && p2 <= 28) return { lat: 26.8467, long: 80.9462 };
+    if (p2 >= 30 && p2 <= 34) return { lat: 26.9124, long: 75.7873 };
+    if (p2 >= 36 && p2 <= 39) return { lat: 23.0225, long: 72.5714 };
+    if (p2 >= 40 && p2 <= 44) return { lat: 19.0760, long: 72.8777 };
+    if (p2 >= 45 && p2 <= 48) return { lat: 23.2599, long: 77.4126 };
+    if (p2 === 49) return { lat: 21.2514, long: 81.6296 };
+    if (p2 >= 50 && p2 <= 53) return { lat: 17.3850, long: 78.4867 };
+    if (p2 >= 56 && p2 <= 59) return { lat: 12.9716, long: 77.5946 };
+    if (p2 >= 60 && p2 <= 66) return { lat: 13.0827, long: 80.2707 };
+    if (p2 >= 67 && p2 <= 69) return { lat: 9.9312, long: 76.2673 };
+    if (p2 >= 70 && p2 <= 74) return { lat: 22.5726, long: 88.3639 };
+    if (p2 >= 75 && p2 <= 77) return { lat: 20.2961, long: 85.8245 };
+    if (p2 === 78) return { lat: 26.1445, long: 91.7362 };
+    if (p2 === 79) return { lat: 25.5788, long: 91.8933 };
+    if (p2 >= 80 && p2 <= 85) return { lat: 25.5941, long: 85.1376 };
+    return { lat: 26.7120, long: 82.9793 };
+}
+
 export function buildHeaders(acc: any, pincode = '272175', city = 'khalilabad', addressId: number | null = null): Record<string, string> {
     const unpacked = acc.xo ? unpackXo(acc.xo) : null;
     const rawPhone = String(acc.phone || acc.mobile || '').replace(/^\++/, '+');
@@ -167,23 +226,25 @@ export function buildHeaders(acc: any, pincode = '272175', city = 'khalilabad', 
     const hash = createHash('sha256').update(seed).digest('hex');
     const defaultGaid = `${hash.slice(0, 8)}-${hash.slice(8, 12)}-4${hash.slice(13, 16)}-8${hash.slice(17, 20)}-${hash.slice(20, 32)}`;
 
+    const defaultAppSessionId = `${hash.slice(8, 16)}-${hash.slice(16, 20)}-4${hash.slice(21, 24)}-a${hash.slice(25, 28)}-${hash.slice(28, 32)}${hash.slice(0, 8)}`;
+
     const instanceId = unpacked?.instanceId || acc.instance_id || acc.instanceId || acc.identity?.instance_id || defaultInstanceId;
     const gaid = acc.gaid || acc.identity?.gaid || defaultGaid;
-    const appSessionId = acc.app_session_id || acc.appSessionId || acc.identity?.app_session_id || randomUUID();
+    const appSessionId = acc.app_session_id || acc.appSessionId || acc.identity?.app_session_id || defaultAppSessionId;
     const raw10 = rawPhone.replace(/\D/g, '').slice(-10);
     // Real Meesho app: u-token = base64("+91" + 10digits)
     const uToken = raw10 ? Buffer.from('+91' + raw10).toString('base64') : (acc.u_token || acc.uToken || '');
 
     const effectiveAuth = acc.authorization || '32c4d8137cn9eb493a1921f203173080';
     const shieldSession = acc.shield_session_id || acc.shieldSessionId || process.env.SHIELD_SESSION_ID || '';
-    const fcmToken = acc.fcm_token || acc.fcmToken || acc.identity?.fcm_token || '';
 
     const uNum = Number(userId || 1);
     const latJitter = ((uNum % 70) - 35) * 0.0002;
     const lngJitter = ((uNum % 90) - 45) * 0.0002;
+    const baseCoords = getApproxCoordsForPincode(pincode);
     const appUserLocation = Buffer.from(JSON.stringify({
-        lat: (26.7120 + latJitter).toFixed(4),
-        long: (82.9793 + lngJitter).toFixed(4),
+        lat: (baseCoords.lat + latJitter).toFixed(4),
+        long: (baseCoords.long + lngJitter).toFixed(4),
         pincode: pincode || '272175',
         city: city || 'khalilabad',
         address_id: addressId ? String(addressId) : null
@@ -200,7 +261,6 @@ export function buildHeaders(acc: any, pincode = '272175', city = 'khalilabad', 
         'instance-id': instanceId,
         'country-iso': 'in',
         'app-session-id': appSessionId,
-        'app-session-count': '3',
         'app-user-id': userId,
         'shield-session-id': shieldSession,
         'u-token': uToken,
@@ -216,9 +276,7 @@ export function buildHeaders(acc: any, pincode = '272175', city = 'khalilabad', 
     if (gaid) {
         headers['app-gaid'] = gaid;
     }
-    if (fcmToken) {
-        headers['app-fcm-token'] = fcmToken;
-    }
+    // Note: app-fcm-token is NOT sent on every request (only used in fcm/refresh body)
 
     return headers;
 }
@@ -242,7 +300,7 @@ async function refreshXo(acc: any): Promise<string | null> {
             acc.xo = newXo;
             try {
                 fs.writeFileSync('src/session_active.json', JSON.stringify(acc, null, 2));
-                saveAccount(acc, acc.telegramUserId).catch(() => {});
+                saveAccount(acc, acc.telegramUserId).catch(() => { });
             } catch { }
             return newXo;
         }
@@ -269,6 +327,7 @@ interface WizardState extends Scenes.WizardSessionData {
     loginPhone?: string;
     loginRequestId?: string;
     loginDevice?: DeviceSession;
+    deferFod?: boolean;
 
     // Order Wizard state
     account?: any;
@@ -401,6 +460,10 @@ function withCancelCheck(stepFn: (ctx: BotCtx) => Promise<any>) {
                 await ctx.reply('📋 <b>Paste Session JSON or cURL:</b>\n\nPaste the exported session JSON or cURL command of the new Meesho account here:', HTML);
                 return;
             }
+            if (text === '📍 Cheapest Pin' || /^\/(cheapest|pin)\b/i.test(text)) {
+                await ctx.scene.leave();
+                return ctx.scene.enter('CHEAPEST_PIN_WIZARD');
+            }
             if (text === '📤 Export Session' || text === '/export') {
                 await ctx.scene.leave();
                 const active = await getActiveAccount(ctx.from?.id);
@@ -469,9 +532,7 @@ const orderWizard = new Scenes.WizardScene<BotCtx>(
             return;
         }
 
-        if (acc.ox) {
-            await refreshXo(acc);
-        }
+        await hydrateImportedSession(acc);
 
         const telegramUserId = ctx.from?.id;
         const savedAccount = await saveAccount(acc, telegramUserId);
@@ -504,9 +565,7 @@ const orderWizard = new Scenes.WizardScene<BotCtx>(
         if (input.startsWith('{') || input.includes('curl') || input.includes('-H \'xo:')) {
             const newAcc = parseSessionInput(input);
             if (newAcc?.xo || newAcc?.ox) {
-                if (newAcc.ox) {
-                    await refreshXo(newAcc);
-                }
+                await hydrateImportedSession(newAcc);
                 const savedAcc = await saveAccount(newAcc, ctx.from?.id);
                 ctx.scene.session.account = savedAcc;
 
@@ -820,51 +879,201 @@ interface ActivePaymentSession {
     chatId?: number;
     customerAmount: number;
     preOrderId?: number | string;
+    productId?: number | string;
     statusMsgId?: number;
     progressLines?: string[];
 }
 const activePayments = new Map<string, ActivePaymentSession>();
+
+const PENDING_PAYMENTS_FILE = 'pending_payments.json';
+
+interface PendingPaymentRecord {
+    orderNum: string;
+    transactionId: string;
+    cartSession: string;
+    userId: number;
+    pin?: string;
+    city?: string;
+    addressId?: number | null;
+    chatId?: number;
+    customerAmount: number;
+    preOrderId?: number | string;
+    productId?: number | string;
+    statusMsgId?: number;
+    createdAt: string;
+}
+
+function loadPendingPayments(): PendingPaymentRecord[] {
+    try {
+        if (fs.existsSync(PENDING_PAYMENTS_FILE)) {
+            const raw = fs.readFileSync(PENDING_PAYMENTS_FILE, 'utf8');
+            const data = JSON.parse(raw);
+            return Array.isArray(data) ? data : [];
+        }
+    } catch (e: any) {
+        console.error('Failed to load pending_payments.json:', e.message);
+    }
+    return [];
+}
+
+function savePendingPayment(rec: PendingPaymentRecord) {
+    try {
+        const list = loadPendingPayments().filter(p => String(p.orderNum) !== String(rec.orderNum));
+        list.push(rec);
+        fs.writeFileSync(PENDING_PAYMENTS_FILE, JSON.stringify(list, null, 2));
+    } catch (e: any) {
+        console.error('Failed to save pending_payments.json:', e.message);
+    }
+}
+
+function removePendingPayment(orderNum: string) {
+    try {
+        if (!fs.existsSync(PENDING_PAYMENTS_FILE)) return;
+        const list = loadPendingPayments().filter(p => String(p.orderNum) !== String(orderNum));
+        fs.writeFileSync(PENDING_PAYMENTS_FILE, JSON.stringify(list, null, 2));
+    } catch (e: any) {
+        console.error('Failed to remove from pending_payments.json:', e.message);
+    }
+}
+
+const confirmingOrders = new Set<string>();
 
 async function handlePaymentSuccess(
     orderNum: string,
     sess: ActivePaymentSession,
     ctxOrTelegram: { reply: (msg: string, extra?: any) => Promise<any>; telegram?: any; chat?: any }
 ) {
+    if (confirmingOrders.has(orderNum)) return;
+    confirmingOrders.add(orderNum);
+    try {
     if (sess.pollInterval) {
         clearInterval(sess.pollInterval);
     }
     activePayments.delete(orderNum);
+    removePendingPayment(orderNum);
 
     let estDelivery = "";
     let orderStatusMsg = "We have received your order";
 
-    console.log(`[PaymentSuccess] Payment verified via Juspay for order ${orderNum}. Syncing order confirmation with Meesho OMS...`);
+    console.log(`[PaymentSuccess] Payment confirmed for order ${orderNum}. Running real app post-order sequence...`);
 
-    // 1. Post-payment OMS confirmation & order details sync (matches curls/orderno.txt & curls/orderdetail.txt)
+    // ── Real app post-order sequence (from Screenshot 15:27:34-15:27:51) ──
+    // Order: api/1.0/preorders/payments/status → api/3.0/order → cart/minview →
+    //        widget-groups/fetch → AppsFlyer(×5) → 3.0/user/orders → 3.0/user/order-details
+    const cronetHeaders = { ...sess.headers, 'user-agent': 'Cronet', 'priority': 'u=1, i' };
+
+    // 1. POST api/1.0/preorders/payments/status FIRST (matching 15:27:34 63b, curls/status.tsx)
+    try {
+        const statusHeaders = { ...sess.headers, 'user-agent': 'okhttp/4.9.0' };
+        await axios.post('https://prod.meeshoapi.com/api/1.0/preorders/payments/status', {
+            pre_order_id: sess.preOrderId ?? -1,
+            is_selling_to_customer: false,
+            order_num: orderNum,
+            retry_in_sec: 5,
+            cart_session: sess.cartSession || '',
+            user_id: Number(sess.userId)
+        }, { headers: statusHeaders, timeout: 8000 });
+    } catch { }
+
+    // 2. POST api/3.0/order SECOND as PRIMARY — OMS confirmation (matching 15:27:34 1.4k & 30.2 order3.0.curl)
     try {
         const orderConfirmRes = await axios.post('https://prod.meeshoapi.com/api/3.0/order', {
             pre_order_id: sess.preOrderId ?? -1,
             is_selling_to_customer: false,
             order_num: orderNum,
+            retry_in_sec: 0,
             cart_session: sess.cartSession || '',
             user_id: Number(sess.userId)
-        }, { headers: sess.headers, timeout: 8000 });
-        estDelivery = orderConfirmRes.data?.orders?.[0]?.delivery_details?.estimated_delivery_date || estDelivery;
+        }, { headers: cronetHeaders, timeout: 10000 });
+        estDelivery = orderConfirmRes.data?.orders?.[0]?.delivery_details?.estimated_delivery_date ||
+            orderConfirmRes.data?.delivery_details?.estimated_delivery_date || estDelivery;
         orderStatusMsg = orderConfirmRes.data?.order_status_message || orderConfirmRes.data?.message || orderStatusMsg;
+        console.log('[PaymentSuccess] ✅ api/3.0/order confirmed:', orderConfirmRes.data?.order_status_message || 'ok');
     } catch (e: any) {
-        console.log('[PaymentSuccess] POST /api/3.0/order notice:', e.response?.status, e.response?.data || e.message);
+        console.log('[PaymentSuccess] api/3.0/order notice:', e.response?.status, e.response?.data || e.message);
+        // Fallback: try 1.0/order
+        try {
+            const fb = await axios.post('https://prod.meeshoapi.com/api/1.0/order', {
+                pre_order_id: sess.preOrderId ?? -1,
+                is_selling_to_customer: false,
+                order_num: orderNum,
+                cart_session: sess.cartSession || '',
+                user_id: Number(sess.userId)
+            }, { headers: cronetHeaders, timeout: 8000 });
+            estDelivery = fb.data?.orders?.[0]?.delivery_details?.estimated_delivery_date || estDelivery;
+            orderStatusMsg = fb.data?.order_status_message || fb.data?.message || orderStatusMsg;
+        } catch { }
     }
 
+    // 3. Fire post-order background calls (non-blocking, real app does these in parallel)
+    //    Real app (Screenshot 6 at 15:27:35-15:27:49):
+    //    cart/minview, configs/application, configs/user, widget-groups/fetch,
+    //    suborders/ratings/pending, 3.0/user/orders, AppsFlyer ×5
+    let fullAcc: any = { user_id: sess.userId };
     try {
+        const accounts = await getAllAccounts();
+        const matched = accounts.find((a: any) => Number(a.user_id || a.userId) === Number(sess.userId));
+        if (matched) fullAcc = matched;
+    } catch { }
+
+    Promise.allSettled([
+        // api/1.0/events — order placed event
+        sendMeeshoEvents([{
+            eventName: 'order_placed',
+            properties: { order_num: orderNum, payment_method: 'UPI', order_amount: sess.customerAmount }
+        }], cronetHeaders, fullAcc, 'IMMEDIATE'),
+        // GET api/1.0/cart/minview — clears cart UI (30.2 capture: GET returning {"total_quantity":...})
+        axios.get('https://prod.meeshoapi.com/api/1.0/cart/minview', { headers: cronetHeaders, timeout: 5000 }),
+        // api/2.0/configs/application + api/2.0/configs/user — app reload
+        axios.get('https://prod.meeshoapi.com/api/2.0/configs/application', { headers: cronetHeaders, timeout: 5000 }),
+        axios.get('https://prod.meeshoapi.com/api/2.0/configs/user', { headers: cronetHeaders, timeout: 5000 }),
+        // api/1.0/widget-groups/fetch — post-order widget reload (30.2 capture: place_order)
+        axios.post('https://prod.meeshoapi.com/api/1.0/widget-groups/fetch',
+            {
+                metadata: {
+                    product_ids: sess.productId ? [Number(sess.productId)] : [],
+                    order_num: orderNum,
+                    coins_earned: 0,
+                    coins_burned: 0
+                },
+                screen_name: 'place_order',
+                user_id: Number(sess.userId)
+            },
+            { headers: cronetHeaders, timeout: 5000 }
+        ),
+        // api/1.0/suborders/ratings/pending — real app calls this at 15:27:49
+        axios.get(`https://prod.meeshoapi.com/api/1.0/suborders/ratings/pending`,
+            { headers: cronetHeaders, timeout: 5000 }
+        ),
+        // api/3.0/user/orders — user order list refresh (matching curls/userorder.txt)
+        axios.post('https://prod.meeshoapi.com/api/3.0/user/orders',
+            { limit: 10, cursor: null, query: null, filters: { sub_order_status: [0], sub_order_created: null }, user_id: Number(sess.userId) },
+            { headers: cronetHeaders, timeout: 5000 }
+        ),
+        // AppsFlyer: af_purchase event (real app fires ×3-5 AF events post-order)
+        simulateAppsFlyer('af_purchase', {
+            af_revenue: sess.customerAmount, af_currency: 'INR',
+            af_order_id: orderNum, af_content_type: 'product'
+        }, { ...fullAcc, user_id: sess.userId, gaid: fullAcc?.gaid || sess.headers?.['app-gaid'] }, cronetHeaders),
+        simulateAppsFlyer('Order Placed', {
+            order_id: orderNum, order_amount: sess.customerAmount,
+            payment_method: 'UPI', is_first_order: true
+        }, { ...fullAcc, user_id: sess.userId }, cronetHeaders),
+    ]).catch(() => { });
+
+    // 4. api/3.0/user/order-details — fetch delivery date (real app: 1.6k, at 15:27:51, curls/orderdetail.txt)
+    try {
+        await new Promise(r => setTimeout(r, 1500)); // small delay like real app
         const detRes = await axios.post('https://prod.meeshoapi.com/api/3.0/user/order-details', {
             order_num: orderNum,
             sub_order_num: `${orderNum}_1`,
             user_id: Number(sess.userId)
-        }, { headers: sess.headers, timeout: 8000 });
-        estDelivery = detRes.data?.order?.delivery_details?.estimated_delivery_date || detRes.data?.delivery_details?.estimated_delivery_date || estDelivery;
+        }, { headers: cronetHeaders, timeout: 8000 });
+        estDelivery = detRes.data?.order?.delivery_details?.estimated_delivery_date ||
+            detRes.data?.delivery_details?.estimated_delivery_date || estDelivery;
         orderStatusMsg = detRes.data?.order?.order_status_message || detRes.data?.order_status_message || orderStatusMsg;
     } catch (e: any) {
-        console.log('[PaymentSuccess] POST /api/3.0/user/order-details notice:', e.response?.status, e.response?.data || e.message);
+        console.log('[PaymentSuccess] order-details notice:', e.response?.status, e.response?.data || e.message);
     }
 
     // 2. Update orders.json
@@ -905,6 +1114,9 @@ async function handlePaymentSuccess(
             }
         }
     );
+    } finally {
+        confirmingOrders.delete(orderNum);
+    }
 }
 
 async function cancelMeeshoOrder(ctx: any, orderNum: string): Promise<void> {
@@ -918,6 +1130,7 @@ async function cancelMeeshoOrder(ctx: any, orderNum: string): Promise<void> {
         }
         activePayments.delete(orderNum);
     }
+    removePendingPayment(orderNum);
 
     // 2. Look up in orders.json
     let savedOrder: any = null;
@@ -976,38 +1189,62 @@ async function cancelMeeshoOrder(ctx: any, orderNum: string): Promise<void> {
     // 4. Send cancellation/failure calls to Meesho
     if (sess) {
         const cartSession = sess.cartSession || savedOrder?.cartSession || '';
-        const preOrderId = savedOrder?.preOrderId || -1;
+        const preOrderId = savedOrder?.preOrderId ?? sess.preOrderId ?? -1;
+        const isAlreadyConfirmed = savedOrder?.status === 'CONFIRMED_COD' || savedOrder?.status === 'CONFIRMED_ONLINE_PAID';
 
-        // A. Report failure to Meesho preorder backend: POST /api/2.0/order/failure
-        try {
-            console.log(`Sending /api/2.0/order/failure for order ${orderNum}...`);
-            await axios.post('https://prod.meeshoapi.com/api/2.0/order/failure', {
-                pre_order_id: preOrderId,
-                order_num: orderNum,
-                cart_session: cartSession,
-                user_id: sess.userId
-            }, { headers: sess.headers, timeout: 8000 });
-            console.log(`✅ Order failure reported to Meesho for ${orderNum}`);
-        } catch (failErr: any) {
-            console.log('Order failure call notice:', failErr.response?.data || failErr.message);
+        if (!isAlreadyConfirmed) {
+            // Check payment status first so we don't send failure signals for an already-paid order
+            try {
+                const statusRes = await axios.post('https://prod.meeshoapi.com/api/1.0/preorders/payments/status', {
+                    pre_order_id: preOrderId,
+                    is_selling_to_customer: false,
+                    order_num: orderNum,
+                    retry_in_sec: 5,
+                    cart_session: cartSession,
+                    user_id: sess.userId
+                }, { headers: { ...sess.headers, 'user-agent': 'okhttp/4.9.0' }, timeout: 8000 });
+                const pStatus = String(
+                    statusRes.data?.payment_status ||
+                    statusRes.data?.status ||
+                    statusRes.data?.result?.status || ''
+                ).toUpperCase();
+                if (pStatus === 'ORDERED' || pStatus === 'SUCCESS' || pStatus === 'COMPLETED' || pStatus === 'CHARGED' || pStatus === 'PAID') {
+                    await handlePaymentSuccess(orderNum, sess, ctx);
+                    return;
+                }
+            } catch { }
+
+            // A. Report failure to Meesho preorder backend: POST /api/2.0/order/failure
+            try {
+                console.log(`Sending /api/2.0/order/failure for order ${orderNum}...`);
+                await axios.post('https://prod.meeshoapi.com/api/2.0/order/failure', {
+                    pre_order_id: preOrderId,
+                    order_num: orderNum,
+                    cart_session: cartSession,
+                    user_id: sess.userId
+                }, { headers: sess.headers, timeout: 8000 });
+                console.log(`✅ Order failure reported to Meesho for ${orderNum}`);
+            } catch (failErr: any) {
+                console.log('Order failure call notice:', failErr.response?.data || failErr.message);
+            }
+
+            // B. Report payment status update: POST /api/1.0/preorders/payments/status
+            try {
+                await axios.post('https://prod.meeshoapi.com/api/1.0/preorders/payments/status', {
+                    pre_order_id: preOrderId,
+                    is_selling_to_customer: false,
+                    order_num: orderNum,
+                    retry_in_sec: 0,
+                    status: 'FAILED',
+                    payment_status: 'FAILED',
+                    cart_session: cartSession,
+                    user_id: sess.userId
+                }, { headers: sess.headers, timeout: 8000 });
+            } catch { }
         }
 
-        // B. Report payment status update: POST /api/1.0/preorders/payments/status
-        try {
-            await axios.post('https://prod.meeshoapi.com/api/1.0/preorders/payments/status', {
-                pre_order_id: preOrderId,
-                is_selling_to_customer: false,
-                order_num: orderNum,
-                retry_in_sec: 0,
-                status: 'FAILED',
-                payment_status: 'FAILED',
-                cart_session: cartSession,
-                user_id: sess.userId
-            }, { headers: sess.headers, timeout: 8000 });
-        } catch { }
-
         // C. If order was confirmed (COD or paid), attempt OMS cancel endpoint
-        if (savedOrder?.status === 'CONFIRMED_COD' || savedOrder?.status === 'CONFIRMED_ONLINE_PAID') {
+        if (isAlreadyConfirmed) {
             try {
                 console.log(`Attempting OMS cancel for confirmed order ${orderNum}...`);
                 await axios.post('https://prod.meeshoapi.com/api/2.0/order/cancel', {
@@ -1108,9 +1345,34 @@ async function runCheckoutPipeline(ctx: any) {
         acc.user_id = Number(acc.user_id || acc.userId);
         acc.userId = acc.user_id;
         acc.phone = String(acc.phone || acc.mobile || acc.user_id).replace(/^\++/, '+');
+        if (!acc.identity || typeof acc.identity !== 'object' || !acc.identity.android_id || !acc.identity.app_session_id || !acc.identity.model) {
+            await ensureDeviceEnvironment(acc);
+            try { await saveAccount(acc, ctx.from?.id); } catch { }
+        }
     }
-    let headers = buildHeaders(acc, s.pin || '272175', s.addrCity || 'khalilabad', s.addressId || null);
+    let headers = buildHeaders(acc, s.pin || '272175', s.addrCity || 'khalilabad', null);
     let currentStepName = 'Cart Add';
+
+    // Ensure Shield session exists before ANY request so shield-session-id is populated throughout
+    let activeShieldId = acc.shield_session_id || acc.shieldSessionId || headers['shield-session-id'] || '';
+    if (!activeShieldId) {
+        try {
+            activeShieldId = await generateShieldSession(acc.identity);
+            if (activeShieldId) {
+                acc.shield_session_id = activeShieldId;
+                acc.shieldSessionId = activeShieldId;
+                if (acc.identity && typeof acc.identity === 'object') acc.identity.shield_session_id = activeShieldId;
+                headers['shield-session-id'] = activeShieldId;
+                if (acc.user_id) {
+                    await sendShieldAttributes(activeShieldId, 'Login', acc.user_id, acc.identity).catch(() => false);
+                }
+                // Persist so subsequent orders reuse it
+                try { await saveAccount(acc); } catch { }
+            }
+        } catch { }
+    } else {
+        headers['shield-session-id'] = activeShieldId;
+    }
 
     const accMasked = acc.phone ? acc.phone.replace(/^\+91|^91|\+/, '').slice(-6) : String(acc.user_id).slice(-6);
 
@@ -1137,11 +1399,12 @@ async function runCheckoutPipeline(ctx: any) {
     try {
         // Step 0: Authentic Configs, FCM & Logged-in FOD Handshake
         try {
-            if (headers['app-fcm-token']) {
+            const accFcmToken = acc.fcm_token || acc.fcmToken || acc.identity?.fcm_token || '';
+            if (accFcmToken) {
                 await axios.post('https://prod.meeshoapi.com/api/1.0/user/fcm/refresh', {
-                    token: headers['app-fcm-token'],
+                    token: accFcmToken,
                     user_id: Number(acc.user_id)
-                }, { headers, timeout: 5000 }).catch(() => {});
+                }, { headers, timeout: 5000 }).catch(() => { });
             }
             await axios.get('https://prod.meeshoapi.com/api/1.0/configs/user', { headers, timeout: 5000 });
             await axios.post('https://prod.meeshoapi.com/api/1.0/fod-personalisation', {
@@ -1149,12 +1412,155 @@ async function runCheckoutPipeline(ctx: any) {
                 from_language_modal: false,
                 installer_package: 'com.android.vending',
                 user_id: Number(acc.user_id)
-            }, { headers, timeout: 6000 });
+            }, { headers: { ...headers, 'user-agent': 'okhttp/4.9.0' }, timeout: 6000 });
             await axios.post('https://prod.meeshoapi.com/api/1.0/home-page/fetch', {}, { headers, timeout: 5000 });
         } catch { }
 
+        // Step 0b: Auto-NCO Warmup — if account has 0 orders, automatically place 1st COD order via
+        //          app-client-id: 'web' (zero FOD) so Order #2 (FOD UPI) doesn't trigger verification cancel.
+        try {
+            let ordRes: any;
+            try {
+                ordRes = await axios.post(
+                    'https://prod.meeshoapi.com/api/3.0/user/orders',
+                    { limit: 10, cursor: null, query: null, filters: { sub_order_status: [0], sub_order_created: null }, user_id: Number(acc.user_id) },
+                    { headers, timeout: 8000 }
+                );
+            } catch (ordErr: any) {
+                if (ordErr.response?.status === 401 && acc.ox) {
+                    const refreshed = await refreshXo(acc);
+                    if (refreshed) {
+                        headers = buildHeaders(acc, s.pin || '272175', s.addrCity || 'khalilabad', null);
+                        if (activeShieldId) headers['shield-session-id'] = activeShieldId;
+                        ordRes = await axios.post(
+                            'https://prod.meeshoapi.com/api/3.0/user/orders',
+                            { limit: 10, cursor: null, query: null, filters: { sub_order_status: [0], sub_order_created: null }, user_id: Number(acc.user_id) },
+                            { headers, timeout: 8000 }
+                        );
+                    }
+                }
+            }
+            const existingOrders = Array.isArray(ordRes?.data?.sub_order_list) ? ordRes.data.sub_order_list : null;
+            if (existingOrders && existingOrders.length === 0) {
+                await updateProgress('🔥 0-order account: placing Auto-NCO Order #1 (Web COD, No FOD)...');
+                const warmupRes = await placeWebCodWarmupOrder(acc, headers, activeShieldId, {
+                    telegramUserId: ctx.from?.id,
+                    forceCod: false
+                });
+                if (!warmupRes.placed) {
+                    throw new Error(
+                        `Auto-NCO Warmup stopped by FOD Guard (${warmupRes.detectedFod?.label || 'FOD'} -₹${warmupRes.detectedFod?.amount || 0}).`
+                    );
+                }
+                const fodNote = warmupRes.liveFod.active ? ` · 🎁 FOD -₹${warmupRes.liveFod.amount} preserved` : '';
+                await updateProgress(`✅ NCO Order #1 placed (#${warmupRes.orderNum}, ₹${warmupRes.codTotal} COD${fodNote})`);
+                await humanDelay(1200, 1800);
+            }
+        } catch (autoWarmupErr: any) {
+            if (String(autoWarmupErr?.message || '').includes('FOD Guard')) throw autoWarmupErr;
+            console.log('Auto-NCO pre-check notice:', autoWarmupErr?.message);
+        }
+
         // Natural human delay before adding to cart
         await humanDelay(1500, 2500);
+
+        const prodIdNum = Number(s.productId) || 0;
+        const catIdNum = Number(s.catalogId || s.productId) || 0;
+        const supIdNum = Number(s.supplierId) > 0 ? Number(s.supplierId) : 2806087;
+        const varIdNum = Number(s.variantId) > 0 ? Number(s.variantId) : 167;
+
+        // Analytics Stage 1: PDP view, dwell time & Buy Now tap
+        await sendMeeshoEvents([
+            {
+                eventName: 'pdp_rating_pill_viewed',
+                properties: {
+                    product_id: prodIdNum,
+                    catalog_id: catIdNum,
+                    number_of_ratings: 12450,
+                    average_ratings: 4.3,
+                    rating_type: 'Supplier Rating'
+                }
+            },
+            {
+                eventName: 'pdp_viewed',
+                properties: {
+                    product_id: prodIdNum,
+                    catalog_id: catIdNum,
+                    origin: 'main',
+                    previous_screen: 'main',
+                    is_mall_verified: true,
+                    is_high_asp_verified: false
+                }
+            },
+            {
+                eventName: 'pdp_load_metrics',
+                properties: {
+                    oncreate_duration: 340,
+                    super_oncreate_duration: 42,
+                    layout_inflation_duration: 255,
+                    onresume_duration: 6,
+                    oncreate_to_onresume_duration: 410,
+                    vm_creation_duration: 12,
+                    ttfd_fetch: 1180,
+                    ttfd_display: 1490,
+                    media_type: 'Image',
+                    media_count: 4,
+                    media_load_time: 420,
+                    media_load_failed: false
+                }
+            },
+            {
+                eventName: 'pdp_time_spend',
+                properties: {
+                    return_type_available: 'basic_return_price',
+                    origin: 'main',
+                    pdp_open_initial_screen: 'main',
+                    catalog_id: catIdNum,
+                    product_id: prodIdNum,
+                    pdp_viewed_id: randomUUID(),
+                    dwell_time: 3500 + Math.floor(Math.random() * 2500),
+                    is_mall_verified: true,
+                    is_high_asp_verified: false,
+                    is_ad: false,
+                    previous_screen: 'main'
+                }
+            },
+            {
+                eventName: 'buy_now_clicked',
+                properties: {
+                    screen: 'single_product',
+                    previous_screen: 'main',
+                    primary_real_estate: 'main',
+                    is_product_result: false,
+                    origin: 'main',
+                    feed_type: 'non csf',
+                    is_mall_verified: true,
+                    is_high_asp_verified: false,
+                    is_size_selected: true,
+                    size_variant_selected: s.variationName || 'Free Size',
+                    catalog_id: catIdNum,
+                    product_id: prodIdNum,
+                    supplier_id: supIdNum,
+                    product_supplier_id: supIdNum,
+                    variation_id: varIdNum,
+                    express_delivery: false,
+                    buy_now_bottom_sheet_visible: false
+                }
+            }
+        ], headers, acc, 'IMMEDIATE');
+
+        // AppsFlyer: af_content_view + af_add_to_cart (real app sends these at PDP → Buy Now)
+        simulateAppsFlyer('af_content_view', {
+            af_content_id: String(prodIdNum),
+            af_content_type: 'product',
+            af_currency: 'INR',
+            af_price: Number(s.prepaidPrice || s.price || 0)
+        }, acc, headers).catch(() => { });
+        simulateAppsFlyer('Buy Now Clicked', {
+            product_id: prodIdNum,
+            catalog_id: catIdNum,
+            checkout_type: 'Buy Now'
+        }, acc, headers).catch(() => { });
 
         const priceTypes = ["basic_return_price", "premium_return_price", "all_return_price", null];
         let cartAdded = false;
@@ -1218,7 +1624,8 @@ async function runCheckoutPipeline(ctx: any) {
                 if (e.response?.status === 401 && acc.ox) {
                     const refreshed = await refreshXo(acc);
                     if (refreshed) {
-                        headers = buildHeaders(acc, s.pin || '272175', s.addrCity || 'khalilabad', s.addressId || null);
+                        headers = buildHeaders(acc, s.pin || '272175', s.addrCity || 'khalilabad', null);
+                        if (activeShieldId) headers['shield-session-id'] = activeShieldId;
                         try {
                             const cartRes = await axios.post('https://prod.meeshoapi.com/api/1.0/cart/add', cartAddPayload, { headers });
                             if (cartRes.data?.success === false) {
@@ -1255,14 +1662,36 @@ async function runCheckoutPipeline(ctx: any) {
         }
 
         await updateProgress('🛒 Cart ready');
-        headers = buildHeaders(acc, s.pin || '272175', s.addrCity || 'khalilabad', s.addressId || null);
+        headers = buildHeaders(acc, s.pin || '272175', s.addrCity || 'khalilabad', null);
+        if (activeShieldId) headers['shield-session-id'] = activeShieldId;
 
-        // 1b. Initial Cart Review (/api/9.0/cart) + Wallet + Payment Options (matches real app capture after cart/add)
+        // Analytics Stage 2: Product added to cart
+        await sendMeeshoEvents([
+            {
+                eventName: 'product_added_to_cart',
+                properties: {
+                    product_id: prodIdNum,
+                    catalog_id: catIdNum,
+                    origin: 'buy_now',
+                    supplier_id: supIdNum,
+                    variation_id: -1,
+                    uxcam_session_url: null,
+                    new_deal_offer_shown: null
+                }
+            }
+        ], headers, acc, 'IMMEDIATE');
+
+        const extractCartSession = (d: any): string =>
+            d?.cart_session || d?.result?.cart_session || d?.data?.cart_session || '';
+
+        // 1b. Initial Cart Review (/api/9.0/cart) — MUST send cart_session: "" (empty string), not the cart/add session.
+        //     Real Meesho app always sends "" here (confirmed in curls/cart2.txt).
+        //     The backend uses the user_id to find the active buy_now cart and returns a fresh cart_session.
         try {
             const initRevRes = await axios.post('https://prod.meeshoapi.com/api/9.0/cart', {
                 context: "review",
                 identifier: "buy_now",
-                cart_session: cartSession,
+                cart_session: "",
                 dest_pin: null,
                 address_id: null,
                 customerAmount: null,
@@ -1277,10 +1706,20 @@ async function runCheckoutPipeline(ctx: any) {
                 is_emi: null,
                 user_id: Number(acc.user_id)
             }, { headers, timeout: 8000 });
-            if (initRevRes.data?.cart_session) cartSession = initRevRes.data.cart_session;
+            const nextCs = extractCartSession(initRevRes.data);
+            if (nextCs) cartSession = nextCs;
+            console.log('9.0/cart (review) cart_session received:', cartSession ? 'yes' : 'none');
         } catch (revInitErr: any) {
             console.log('Initial /api/9.0/cart (review) notice:', revInitErr.response?.status, revInitErr.response?.data || revInitErr.message);
         }
+
+        // Real app (15:26:43, curls/ftch.txt): widget-groups/fetch after 9.0/cart (review)
+        try {
+            await axios.post('https://prod.meeshoapi.com/api/1.0/widget-groups/fetch', {
+                screen_name: 'review',
+                user_id: Number(acc.user_id)
+            }, { headers, timeout: 5000 });
+        } catch { }
 
         try {
             await axios.post('https://prod.meeshoapi.com/api/v1/wallet/list', {
@@ -1327,7 +1766,37 @@ async function runCheckoutPipeline(ctx: any) {
 
         await humanDelay(1200, 2200);
 
-        // 3. Cart Location (Binds address into cart session)
+        // 3a. Cart Location — Step 1: address_bottom_sheet_summary with cart_session: "" (matches curls/cartLoca.txt).
+        //     Real app opens the address sheet BEFORE binding — sends empty session and address_id.
+        currentStepName = 'POST /api/1.0/cart/location (address_bottom_sheet_summary)';
+        try {
+            const locSheetRes = await axios.post('https://prod.meeshoapi.com/api/1.0/cart/location', {
+                context: "address_bottom_sheet_summary",
+                identifier: "buy_now",
+                cart_session: "",
+                dest_pin: s.pin || "272175",
+                address_id: Number(s.addressId),
+                customerAmount: null,
+                payment_modes: null,
+                replaceable: null,
+                item: null,
+                payment_instrument: null,
+                bank_offers: null,
+                filter_products: null,
+                is_self_pickup: null,
+                self_pickup_address: null,
+                is_emi: null,
+                user_id: Number(acc.user_id)
+            }, { headers, timeout: 8000 });
+            console.log('cart/location (sheet) status:', locSheetRes.data?.success);
+        } catch (e: any) {
+            console.log('Cart location (sheet) notice:', e.response?.status, e.response?.data || e.message);
+        }
+
+        await humanDelay(800, 1500);
+
+        // 3b. Cart Location — Step 2: context=review with real cart_session (matches curls/cartloca2.txt).
+        //     This is the actual address binding that locks the address into the checkout session.
         currentStepName = 'POST /api/1.0/cart/location';
         const cartLocationPayload = {
             context: "review",
@@ -1352,41 +1821,71 @@ async function runCheckoutPipeline(ctx: any) {
             const err = locRes.data?.error || {};
             throw new Error(`Delivery Location Error: ${err.message || err.title || JSON.stringify(err)}`);
         }
-        if (locRes.data?.cart_session) cartSession = locRes.data.cart_session;
+        const locCs = extractCartSession(locRes.data);
+        if (locCs) cartSession = locCs;
+
+        // Now that address is bound, update headers to include real addressId in app-user-location
+        headers = buildHeaders(acc, s.pin || '272175', s.addrCity || 'khalilabad', s.addressId || null);
+        if (activeShieldId) headers['shield-session-id'] = activeShieldId;
 
         await updateProgress('📍 Address applied');
+
+        // Analytics Stage 3: Address form/selection confirmation
+        await sendMeeshoEvents([
+            {
+                eventName: 'user_edits_address_field',
+                properties: {
+                    platform: 'Webview',
+                    page: 'Address Form',
+                    checkout_type: 'Buy Now',
+                    webview_userid: String(acc.user_id),
+                    form_mode: 'select',
+                    is_v2: false,
+                    address_field: 'Address Line 1',
+                    fill_type: 'Saved',
+                    is_validation_passed: true
+                }
+            }
+        ], headers, acc, 'BATCH');
 
         // Human pause: simulating checkout summary -> payment screen transition
         await humanDelay(1600, 2800);
 
-        // 4. Payment Summary Cart (/api/9.0/cart context=payment_summary)
-        currentStepName = 'POST /api/9.0/cart (Payment Summary)';
+        // NOTE: 9.0/cart (payment_summary) is NOT in the real UPI intent flow — skipped intentionally.
+        // Real app goes directly from cart/location → payments/user-details → bnpl → paymentinfo.
         let summaryTotal = Number(s.prepaidPrice || s.price || 0);
-        try {
-            const sumRes = await axios.post('https://prod.meeshoapi.com/api/9.0/cart', {
-                context: "payment_summary",
-                identifier: "buy_now",
-                cart_session: cartSession,
-                dest_pin: null,
-                address_id: null,
-                customerAmount: null,
-                payment_modes: [],
-                replaceable: false,
-                item: null,
-                payment_instrument: null,
-                bank_offers: null,
-                filter_products: null,
-                is_self_pickup: null,
-                self_pickup_address: null,
-                is_emi: null,
-                user_id: Number(acc.user_id)
-            }, { headers, timeout: 8000 });
-            if (sumRes.data?.cart_session) cartSession = sumRes.data.cart_session;
-            const sumTotal = sumRes.data?.result?.effective_total_with_ppd || sumRes.data?.result?.effective_total || sumRes.data?.result?.total;
-            if (sumTotal) summaryTotal = Number(sumTotal);
-        } catch (sumErr: any) {
-            console.log('Payment summary /api/9.0/cart notice:', sumErr.response?.status, sumErr.response?.data || sumErr.message);
-        }
+
+        // Analytics Stage 4: Review screen viewed
+        const estPrice = Number(summaryTotal || s.prepaidPrice || s.price || 0);
+        await sendMeeshoEvents([
+            {
+                eventName: 'review_screen_viewed',
+                properties: {
+                    total_product_price: estPrice,
+                    delivery_fee: 0,
+                    total_additional_fee: 0,
+                    final_price: estPrice,
+                    screen: 'review_order',
+                    is_bmsm_combo_product: [false],
+                    order_amount: estPrice,
+                    self_pickup_module_shown: false,
+                    review_variant: 'fomo_variant_1',
+                    self_pickup_enabled: false,
+                    product_ids: [prodIdNum],
+                    selected_price_type_id: ['basic_return_price'],
+                    default_address: `${s.addrCity || 'khalilabad'}, ${s.pin || '272175'}`,
+                    variation_id: [varIdNum],
+                    estimated_delivery_days: '12',
+                    catalog_id: [catIdNum],
+                    product_id: [prodIdNum],
+                    supplier_id: [supIdNum],
+                    total_suppliers_in_cart: 1,
+                    cart_total_amount: estPrice,
+                    total_products: 1,
+                    cart_effective_total: estPrice
+                }
+            }
+        ], headers, acc, 'BATCH');
 
         // 4b. User details update for cart session
         currentStepName = 'POST /api/1.0/payments/user-details';
@@ -1399,7 +1898,8 @@ async function runCheckoutPipeline(ctx: any) {
                 user_id: Number(acc.user_id)
             };
             const udRes = await axios.post('https://prod.meeshoapi.com/api/1.0/payments/user-details', udPayload, { headers });
-            if (udRes.data?.cart_session) cartSession = udRes.data.cart_session;
+            const udCs = extractCartSession(udRes.data);
+            if (udCs) cartSession = udCs;
             if (udRes.data?.order_total) summaryTotal = Number(udRes.data.order_total);
         } catch (udErr: any) {
             console.log('Payments user-details notice:', udErr.response?.status, udErr.response?.data || udErr.message);
@@ -1526,10 +2026,13 @@ async function runCheckoutPipeline(ctx: any) {
             };
             await axios.post('https://prod.meeshoapi.com/api/v3/offers/list', offersPayload, {
                 headers: { ...headers, 'line-of-business': 'MEESHO_MARKETPLACE' },
-                timeout: 8000
+                timeout: 5000
             });
         } catch (offerErr: any) {
-            console.log('Offers list notice:', offerErr.response?.status, offerErr.response?.data || offerErr.message);
+            // Timeout is normal — offers/list is best-effort, never blocks checkout
+            if (!offerErr.code?.includes('TIMEOUT') && !offerErr.message?.includes('timeout')) {
+                console.log('Offers list notice:', offerErr.response?.status, offerErr.response?.data || offerErr.message);
+            }
         }
 
         // 4e. BNPL Eligibility (/api/v1/bnpl/eligibility, matches curls/eligible.txt)
@@ -1548,7 +2051,8 @@ async function runCheckoutPipeline(ctx: any) {
 
         await humanDelay(1400, 2400);
 
-        // 5. Payment Info (UPI QR mode — exact match to curls/payqr.txt)
+        // 5a. Payment Info — FIRST call (matches real capture: payment_modes=["juspay"], no instrument)
+        //     This tells Meesho's backend to open the Juspay payment block.
         currentStepName = 'POST /api/1.0/cart/paymentinfo';
         const paymentInfoPayload = {
             context: "payment_summary",
@@ -1557,7 +2061,7 @@ async function runCheckoutPipeline(ctx: any) {
             dest_pin: null,
             address_id: null,
             customerAmount: null,
-            payment_modes: ["upi_qr"],
+            payment_modes: ["juspay"],
             replaceable: null,
             item: null,
             payment_instrument: null,
@@ -1573,12 +2077,13 @@ async function runCheckoutPipeline(ctx: any) {
             const err = payRes.data?.error || {};
             throw new Error(`Payment Info Error: ${err.message || err.title || JSON.stringify(err)}`);
         }
-        if (payRes.data?.cart_session) cartSession = payRes.data.cart_session;
+        const payCs = extractCartSession(payRes.data);
+        if (payCs) cartSession = payCs;
 
-        // Calculate amount accurately from Meesho paymentinfo result (Online UPI only)
+        // Calculate amount from first paymentinfo response
         const payResult = payRes.data?.result || {};
         const resPpd = payResult.effective_total_with_ppd || payResult.effective_total || payResult.total;
-        const customerAmount = Number(resPpd || summaryTotal || s.prepaidPrice || s.price || 0);
+        let customerAmount = Number(resPpd || summaryTotal || s.prepaidPrice || s.price || 0);
 
         const bannerDiscount = payResult.price_detail_banner_info?.display_text || '';
         const discountDetails = (payResult.price_break_up || [])
@@ -1592,52 +2097,255 @@ async function runCheckoutPipeline(ctx: any) {
             (discountDetails ? `\n🏷️ Discounts: ${H(discountDetails)}` : (bannerDiscount ? `\n🏷️ ${H(bannerDiscount)}` : ''))
         );
 
-        // 6. Preorder Submission (UPI QR via Juspay HyperAPI — exact match to curls/payqrpre.txt)
-        let activeShieldId = acc.shield_session_id || acc.shieldSessionId || headers['shield-session-id'] || '';
-        if (!activeShieldId) {
-            activeShieldId = await generateShieldSession(acc.identity);
-            if (activeShieldId) {
-                acc.shield_session_id = activeShieldId;
-                acc.shieldSessionId = activeShieldId;
-                headers['shield-session-id'] = activeShieldId;
-            }
+        // 5b. Payment Info — SECOND call (matches real capture: payment_modes=["online_v2"] + payment_instrument)
+        //     Sent after Juspay SDK loads (~8-10s). Locks in UPI/MPS/JUSPAY_S2S as the payment method.
+        //     The cart_session from THIS response is what goes into preorders.
+        currentStepName = 'POST /api/1.0/cart/paymentinfo (confirm UPI)';
+        // Run Juspay SDK asset simulation IN PARALLEL with the delay (matches real app traffic pattern)
+        await Promise.all([
+            humanDelay(7000, 10000),          // wait 7-10s like real Juspay SDK load
+            simulateJuspaySDK(headers, acc),   // fire CDN GETs + godel/analytics ping concurrently
+        ]);
+        try {
+            const payRes2 = await axios.post('https://prod.meeshoapi.com/api/1.0/cart/paymentinfo', {
+                context: "payment_summary",
+                identifier: "buy_now",
+                cart_session: cartSession,
+                dest_pin: null,
+                address_id: null,
+                customerAmount: null,
+                payment_modes: ["online_v2"],
+                replaceable: false,
+                item: null,
+                payment_instrument: {
+                    payment_method_type: "UPI",
+                    payment_method: "UPI",
+                    payment_aggregator: "MPS",
+                    payment_provider: "JUSPAY_S2S",
+                    processor_id: "internal_native",
+                    payment_card_type: "",
+                    payment_card_issuer: "",
+                    txn_type: "UPI_PAY",
+                    upi_app: "com.helper.upibridge",
+                    card_type: null,
+                    bank_code: null,
+                    card_bin: null,
+                    card_fingerprint: null,
+                    payment_method_fingerprint: null,
+                    issuing_card_bank: null
+                },
+                bank_offers: null,
+                filter_products: null,
+                is_self_pickup: null,
+                self_pickup_address: null,
+                is_emi: null,
+                user_id: Number(acc.user_id)
+            }, { headers: { ...headers, 'user-agent': 'okhttp/4.9.0' }, timeout: 10000 });
+            const payCs2 = extractCartSession(payRes2.data);
+            if (payCs2) cartSession = payCs2;
+            // Update amount if the second paymentinfo refines it
+            const pay2Result = payRes2.data?.result || {};
+            const pay2Total = pay2Result.effective_total_with_ppd || pay2Result.effective_total || pay2Result.total;
+            if (pay2Total) customerAmount = Number(pay2Total);
+            console.log('✅ Second paymentinfo done. cart_session updated:', !!payCs2, 'amount:', customerAmount);
+        } catch (pi2Err: any) {
+            console.log('Second paymentinfo notice (non-fatal):', pi2Err.response?.status, pi2Err.response?.data || pi2Err.message);
         }
+
+        // Analytics Stage 5: payment_method_selected (real app sends after Juspay SDK selects UPI)
+        await sendMeeshoEvents([{
+            eventName: 'payment_method_selected',
+            properties: {
+                payment_method: 'UPI',
+                payment_aggregator: 'MPS',
+                payment_provider: 'JUSPAY_S2S',
+                upi_app: 'com.helper.upibridge',
+                screen: 'payment_screen',
+                checkout_type: 'Buy Now',
+                product_ids: [prodIdNum],
+                catalog_id: catIdNum,
+                order_amount: customerAmount
+            }
+        }], headers, acc, 'IMMEDIATE');
+
+        // 6. Preorder Submission — UPI intent via JUSPAY_S2S/MPS (exact match to real capture preorderreq.txt)
+        // Shield session already ensured at the top of runCheckoutPipeline; just send PLACE_ORDER attributes
         if (activeShieldId) {
             await sendShieldAttributes(activeShieldId, 'PLACE_ORDER', acc.user_id, acc.identity);
         }
 
+        // Analytics Stage 6: place_order_clicked (real app sends just before hitting preorders)
+        await sendMeeshoEvents([{
+            eventName: 'place_order_clicked',
+            properties: {
+                payment_method: 'UPI',
+                payment_aggregator: 'MPS',
+                order_amount: customerAmount,
+                product_ids: [prodIdNum],
+                catalog_id: catIdNum,
+                variation_id: varIdNum,
+                checkout_type: 'Buy Now',
+                is_first_order: true
+            }
+        }], headers, acc, 'IMMEDIATE');
+
         currentStepName = 'POST /api/4.0/preorders';
-        const preorderHeaders = { ...headers };
+        // Real capture (curls/gotpreorder.txt): okhttp/4.9.0 user-agent and non-null address_id in app-user-location.
+        const preorderHeaders: Record<string, string> = {
+            ...buildHeaders(acc, s.pin || '272175', s.addrCity || 'khalilabad', s.addressId || null),
+            'user-agent': 'okhttp/4.9.0'
+        };
+        // Always carry the active shield-session-id into preorders (required: c5c4b64c... in real capture)
+        if (activeShieldId) preorderHeaders['shield-session-id'] = activeShieldId;
         const preorderPayload = {
             payment_method_type: "UPI",
             identifier: "buy_now",
-            payment_aggregator: "JUSPAY",
+            payment_aggregator: "MPS",          // was "JUSPAY" — real capture uses "MPS"
             is_selling_to_customer: false,
-            cart_session: cartSession,
+            cart_session: cartSession,           // from second paymentinfo response
+            vpa: null,
             address_id: Number(s.addressId),
+            direct_wallet_token: null,
             customer_amount: Number(customerAmount),
-            payment_flow_type: "qr",
+            upi_package_name: "com.helper.upibridge",
+            payment_flow_type: "intent",         // was "qr" — real capture uses "intent"
             sender_id: -1,
-            payment_meta_data: {
-                expiry_time: 15
-            },
-            payment_provider: "JUSPAY",
-            processor_id: "in.juspay.hyperapi",
+            card_token: null,
+            payment_provider: "JUSPAY_S2S",      // was "JUSPAY" — real capture uses "JUSPAY_S2S"
+            processor_id: "internal_native",     // was "in.juspay.hyperapi" — real capture uses "internal_native"
             payment_method: "UPI",
             enable_price_unbundling: true,
             user_id: Number(acc.user_id)
+            // NOTE: payment_meta_data removed — NOT present in real capture
         };
 
         // Human pause: simulating user verifying final billing & tapping Pay/Submit
         await humanDelay(2200, 3800);
 
+        const refreshCartForPreorder = async (): Promise<{ freshSession: string; freshAmount: number }> => {
+            let freshSession = '';
+            let freshAmount = customerAmount;
+            try {
+                console.log('🔄 Refreshing cart — 9.0/cart (review, cart_session: "")...');
+                // Must use "" like initial call — backend finds active buy_now cart by user_id
+                const revRes = await axios.post('https://prod.meeshoapi.com/api/9.0/cart', {
+                    context: 'review',
+                    identifier: 'buy_now',
+                    cart_session: '',
+                    dest_pin: null,
+                    address_id: null,
+                    customerAmount: null,
+                    payment_modes: null,
+                    replaceable: null,
+                    item: null,
+                    payment_instrument: null,
+                    bank_offers: null,
+                    filter_products: true,
+                    is_self_pickup: null,
+                    self_pickup_address: null,
+                    is_emi: null,
+                    user_id: Number(acc.user_id)
+                }, { headers, timeout: 8000 });
+                const revCs = extractCartSession(revRes.data);
+                if (revCs) freshSession = revCs;
+            } catch (e: any) {
+                console.log('Cart refresh notice:', e.response?.status, e.response?.data || e.message);
+                freshSession = cartSession; // fallback
+            }
+            // Re-bind address with fresh session (context=review)
+            try {
+                const locRefRes = await axios.post('https://prod.meeshoapi.com/api/1.0/cart/location', {
+                    context: 'review',
+                    identifier: 'buy_now',
+                    cart_session: freshSession,
+                    dest_pin: s.pin || '272175',
+                    address_id: Number(s.addressId),
+                    customerAmount: null,
+                    payment_modes: null,
+                    replaceable: null,
+                    item: null,
+                    payment_instrument: null,
+                    bank_offers: null,
+                    filter_products: null,
+                    is_self_pickup: null,
+                    self_pickup_address: null,
+                    is_emi: null,
+                    user_id: Number(acc.user_id)
+                }, { headers, timeout: 8000 });
+                const locCs = extractCartSession(locRefRes.data);
+                if (locCs) freshSession = locCs;
+            } catch (e: any) {
+                console.log('Cart location (refresh) notice:', e.response?.status, e.response?.data || e.message);
+            }
+            try {
+                const piRes = await axios.post('https://prod.meeshoapi.com/api/1.0/cart/paymentinfo', {
+                    context: 'payment_summary',
+                    identifier: 'buy_now',
+                    cart_session: freshSession,
+                    dest_pin: null,
+                    address_id: null,
+                    customerAmount: null,
+                    payment_modes: ['juspay'],
+                    replaceable: null,
+                    item: null,
+                    payment_instrument: null,
+                    bank_offers: null,
+                    filter_products: null,
+                    is_self_pickup: null,
+                    self_pickup_address: null,
+                    is_emi: null,
+                    user_id: Number(acc.user_id)
+                }, { headers, timeout: 8000 });
+                const piCs = extractCartSession(piRes.data);
+                if (piCs) freshSession = piCs;
+                const piResult = piRes.data?.result || {};
+                const piTotal = piResult.effective_total_with_ppd || piResult.effective_total || piResult.total;
+                if (piTotal) freshAmount = Number(piTotal);
+            } catch (e: any) {
+                console.log('Paymentinfo refresh notice:', e.response?.status, e.response?.data || e.message);
+            }
+            return { freshSession, freshAmount };
+        };
+
+        const isReviewCartError = (data: any) => {
+            const title = String(data?.error?.title || data?.title || '').toLowerCase();
+            const msg = String(data?.error?.message || data?.message || '').toLowerCase();
+            return title.includes('review') || msg.includes('review') || msg.includes('updated');
+        };
+
         let orderRes: any = null;
         try {
             orderRes = await axios.post('https://prod.meeshoapi.com/api/4.0/preorders', preorderPayload, { headers: preorderHeaders });
+            if (orderRes.data?.success === false) {
+                console.log('⚠️ Preorder returned success:false. Full response:', JSON.stringify(orderRes.data).slice(0, 2000));
+            }
         } catch (preErr: any) {
             const errMsg = JSON.stringify(preErr.response?.data || preErr.message);
             console.log('Preorder error:', errMsg);
             throw preErr;
+        }
+
+        if (orderRes.data?.success === false && isReviewCartError(orderRes.data)) {
+            console.log('⚠️ Cart stale on preorders — refreshing cart_session and retrying...');
+            await updateProgress('🔄 Cart updated by Meesho — retrying...');
+            const { freshSession, freshAmount } = await refreshCartForPreorder();
+            cartSession = freshSession;
+            const retryPayload = {
+                ...preorderPayload,
+                cart_session: freshSession,
+                customer_amount: freshAmount
+            };
+            await humanDelay(1500, 2500);
+            try {
+                orderRes = await axios.post('https://prod.meeshoapi.com/api/4.0/preorders', retryPayload, { headers: preorderHeaders });
+                if (orderRes.data?.success === false) {
+                    console.log('⚠️ Preorder RETRY success:false. Full response:', JSON.stringify(orderRes.data).slice(0, 2000));
+                }
+            } catch (retryErr: any) {
+                const errMsg = JSON.stringify(retryErr.response?.data || retryErr.message);
+                console.log('Preorder retry error:', errMsg);
+                throw retryErr;
+            }
         }
 
         if (orderRes.data?.success === false) {
@@ -1645,12 +2353,20 @@ async function runCheckoutPipeline(ctx: any) {
             throw new Error(`Meesho Preorder Error: ${err?.title || ''} - ${err?.message || JSON.stringify(err)}`);
         }
 
+        // Real preorder response: { order_num, transaction_params: "{...}" }
+        // pre_order_id lives inside transaction_params.payload.order_id (confirmed from preorderres.txt)
+        const txParamsRaw = orderRes.data?.transaction_params || orderRes.data?.qr_transaction_params || '';
+        let txParamsParsed: any = {};
+        try { txParamsParsed = typeof txParamsRaw === 'string' ? JSON.parse(txParamsRaw) : (txParamsRaw || {}); } catch { }
+
         const preOrderId = orderRes.data?.pre_order_id ||
             orderRes.data?.data?.pre_order_id ||
             orderRes.data?.preorder_id ||
             orderRes.data?.data?.preorder_id ||
             orderRes.data?.id ||
             orderRes.data?.result?.id ||
+            txParamsParsed?.payload?.order_id ||   // ← real capture: "358910464137478592"
+            orderRes.data?.order_num ||             // ← final fallback to order_num
             -1;
         const orderNum = orderRes.data?.order_num || orderRes.data?.data?.order_num || orderRes.data?.order_id || 'OK';
 
@@ -1661,6 +2377,32 @@ async function runCheckoutPipeline(ctx: any) {
         }
 
         await updateProgress('🧾 Order placed');
+
+        // Post-preorder Shield telemetry (matching 15:27:07 in Screenshot 9: /device/v2/mobile first, then /device/v2/api/attributes)
+        if (activeShieldId) {
+            await generateShieldSession(acc.identity, activeShieldId, 'PLACE_ORDER');
+            await sendShieldAttributes(activeShieldId, 'PLACE_ORDER', acc.user_id, acc.identity);
+        }
+
+        // AppsFlyer: af_initiated_checkout + Meesho events (fires immediately after preorder success)
+        simulateAppsFlyer('af_initiated_checkout', {
+            af_revenue: customerAmount,
+            af_currency: 'INR',
+            af_content_id: String(prodIdNum),
+            af_content_type: 'product',
+            order_id: String(orderNum),
+            af_order_id: String(orderNum)
+        }, acc, preorderHeaders).catch(() => { });
+        sendMeeshoEvents([{
+            eventName: 'checkout_initiated',
+            properties: {
+                order_num: String(orderNum),
+                order_amount: customerAmount,
+                payment_method: 'UPI',
+                product_ids: [prodIdNum],
+                catalog_id: catIdNum
+            }
+        }], preorderHeaders, acc, 'IMMEDIATE').catch(() => { });
 
         // Record order
         saveOrder({
@@ -1751,30 +2493,68 @@ async function runCheckoutPipeline(ctx: any) {
             chatId: ctx.chat?.id,
             customerAmount,
             preOrderId: preOrderId,
+            productId: s.productId,
             statusMsgId: statusMsg?.message_id,
             progressLines
         };
         activePayments.set(String(orderNum), sessInfo);
+        savePendingPayment({
+            orderNum: String(orderNum),
+            transactionId: String(transactionId || ''),
+            cartSession,
+            userId: Number(acc.user_id),
+            pin: s.pin || '272175',
+            city: s.addrCity || 'khalilabad',
+            addressId: s.addressId || null,
+            chatId: ctx.chat?.id,
+            customerAmount,
+            preOrderId: preOrderId,
+            productId: s.productId,
+            statusMsgId: statusMsg?.message_id,
+            createdAt: new Date().toISOString()
+        });
 
-        // Live Background Payment Status Checker (matching Meesho App polling)
-        if (transactionId) {
-            const pollHeaders = { ...headers };
+        // Live Background Payment Status Checker — polls Meesho's preorder status endpoint
+        // Real app uses: POST /api/1.0/preorders/payments/status (confirmed from screenshot 3)
+        // Fallback: also try GET /api/v3/payments/{id}/status (Juspay direct)
+        if (preOrderId && preOrderId !== -1) {
+            const pollHeaders = { ...preorderHeaders, 'user-agent': 'okhttp/4.9.0' };
             let pollCount = 0;
-            const maxPolls = 36; // 36 * 5s = 3 minutes
+            const maxPolls = 180; // 180 × 5s = 15 minutes
             const pollInterval = setInterval(async () => {
                 pollCount++;
                 if (pollCount > maxPolls || !activePayments.has(String(orderNum))) {
                     clearInterval(pollInterval);
+                    if (pollCount > maxPolls) removePendingPayment(String(orderNum));
                     return;
                 }
                 try {
-                    const statusRes = await axios.get(`https://prod.meeshoapi.com/api/v3/payments/${transactionId}/status?sync=true`, { headers: pollHeaders });
-                    const pStatus = statusRes.data?.status || statusRes.data?.payment_status || statusRes.data?.result?.status;
-                    if (pStatus === 'SUCCESS' || pStatus === 'COMPLETED' || pStatus === 'CHARGED') {
+                    // Primary: Meesho's own preorder payment status endpoint (real app flow)
+                    // NOTE: real capture (curls/status.tsx) does NOT send a 'status' field in the body
+                    const statusRes = await axios.post(
+                        'https://prod.meeshoapi.com/api/1.0/preorders/payments/status',
+                        {
+                            pre_order_id: preOrderId,
+                            is_selling_to_customer: false,
+                            order_num: orderNum,
+                            retry_in_sec: 5,
+                            cart_session: cartSession || '',
+                            user_id: Number(acc.user_id)
+                        },
+                        { headers: pollHeaders, timeout: 8000 }
+                    );
+                    const pStatus = String(
+                        statusRes.data?.payment_status ||
+                        statusRes.data?.status ||
+                        statusRes.data?.result?.status || ''
+                    ).toUpperCase();
+                    if (pStatus === 'SUCCESS' || pStatus === 'COMPLETED' || pStatus === 'CHARGED' || pStatus === 'PAID' || pStatus === 'ORDERED') {
+                        clearInterval(pollInterval);
                         await handlePaymentSuccess(String(orderNum), sessInfo, ctx);
-                    } else if (pStatus === 'FAILED') {
+                    } else if (pStatus === 'FAILED' || pStatus === 'FAILURE') {
                         clearInterval(pollInterval);
                         activePayments.delete(String(orderNum));
+                        removePendingPayment(String(orderNum));
                         updateOrderStatus(String(orderNum), 'PAYMENT_FAILED');
                         await ctx.reply(`❌ <b>Payment Failed on Meesho</b> for Order #${orderNum}.`, HTML);
                     }
@@ -1827,9 +2607,11 @@ const phoneLoginWizard = new Scenes.WizardScene<BotCtx>(
             return;
         }
 
-        const waitMsg = await ctx.reply(`⏳ <i>Requesting OTP for +91 ${phone} via OTPLess...</i>`, HTML);
+        const deferFod = Boolean((ctx.scene.state as any)?.deferFod || ctx.scene.session.deferFod);
+        ctx.scene.session.deferFod = deferFod;
+        const waitMsg = await ctx.reply(`⏳ <i>Requesting OTP for +91 ${phone} via OTPLess${deferFod ? ' (FOD Deferred)' : ''}...</i>`, HTML);
 
-        const res = await requestLoginOtp(phone);
+        const res = await requestLoginOtp(phone, undefined, deferFod);
         if (!res.success || (!res.otplessSession && !res.requestId)) {
             try { await ctx.telegram.deleteMessage(ctx.chat!.id, waitMsg.message_id); } catch { }
             await ctx.reply(
@@ -1883,10 +2665,11 @@ const phoneLoginWizard = new Scenes.WizardScene<BotCtx>(
             return ctx.scene.leave();
         }
 
-        const waitMsg = await ctx.reply('⏳ <i>Verifying OTP & activating First Order Discount on Meesho...</i>', HTML);
+        const deferFod = Boolean((ctx.scene.state as any)?.deferFod || ctx.scene.session.deferFod);
+        const waitMsg = await ctx.reply(deferFod ? '⏳ <i>Verifying OTP (preserving FOD for Order #2)...</i>' : '⏳ <i>Verifying OTP & activating First Order Discount on Meesho...</i>', HTML);
 
         const telegramUserId = ctx.from?.id;
-        const verifyRes = await verifyLoginOtp(requestId, otp, device, telegramUserId);
+        const verifyRes = await verifyLoginOtp(requestId, otp, device, telegramUserId, deferFod);
 
         try { await ctx.telegram.deleteMessage(ctx.chat!.id, waitMsg.message_id); } catch { }
 
@@ -1924,8 +2707,29 @@ const phoneLoginWizard = new Scenes.WizardScene<BotCtx>(
     })
 );
 
+const cheapestPinWizard = new Scenes.WizardScene<BotCtx>(
+    'CHEAPEST_PIN_WIZARD',
+    async (ctx) => {
+        await ctx.reply(
+            '📍 <b>Cheapest Pincode Finder</b>\n\n' +
+            'Send any Meesho product link or Product ID (and optionally extra pincodes after a space, e.g. <code>https://www.meesho.com/s/p/... 272175</code>).\n\n' +
+            '<i>(Send /cancel anytime to go back)</i>',
+            HTML
+        );
+        return ctx.wizard.next();
+    },
+    withCancelCheck(async (ctx) => {
+        if (!ctx.message || !('text' in ctx.message)) return;
+        const parts = ctx.message.text.trim().split(/\s+/);
+        const productInput = parts[0] || '';
+        const extraPins = parts.slice(1).filter(p => /^\d{6}$/.test(p));
+        await ctx.scene.leave();
+        await runCheapestPincodeLookup(ctx, productInput, extraPins);
+    })
+);
+
 // ─── Telegraf Stage & Launch ──────────────────────────────────────────────────
-const stage = new Scenes.Stage<BotCtx>([orderWizard, phoneLoginWizard]);
+const stage = new Scenes.Stage<BotCtx>([orderWizard, phoneLoginWizard, cheapestPinWizard]);
 const telegramIpv4Agent = new https.Agent({ family: 4, keepAlive: true });
 const bot = new Telegraf<BotCtx>(BOT_TOKEN, {
     telegram: { agent: telegramIpv4Agent }
@@ -1935,8 +2739,9 @@ bot.use(stage.middleware());
 
 const MAIN_KEYBOARD = Markup.keyboard([
     ['🛒 Order', '📱 Phone Login'],
-    ['➕ Add JSON', '👤 Accounts'],
-    ['📦 My Orders', '📤 Export Session']
+    ['➕ Add JSON', '🔥 Warmup COD'],
+    ['👤 Accounts', '📦 My Orders'],
+    ['📍 Cheapest Pin', '📤 Export Session']
 ]).resize();
 
 async function sendExportedSession(ctx: any, acc: any, label = 'Active Account'): Promise<void> {
@@ -2175,7 +2980,9 @@ bot.start(async (ctx) => {
         `📦 <b>Database Status:</b> ${mongoStatus}\n\n` +
         '• <b>🛒 Order</b> — Interactive account selector & instant checkout\n' +
         '• <b>📱 Phone Login</b> — Sign up or login with OTP (Auto First Order Discount)\n' +
-        '• <b>➕ Add JSON</b> — Save & activate a new Meesho account session\n' +
+        '• <b>➕ Add JSON</b> — Save & hydrate a Meesho session (preserves FOD for Order #2)\n' +
+        '• <b>🔥 Warmup COD</b> — Place 1st dummy COD order (no FOD) so 2nd FOD order ships\n' +
+        '• <b>📍 Cheapest Pin</b> — Find the cheapest delivery pincode across India for any product\n' +
         '• <b>📦 My Orders</b> — View orders history & live tracking\n' +
         '• <b>📤 Export Session</b> — Export session JSON for Meesho Auth app\n' +
         '• <b>👤 Accounts</b> — View and manage all your accounts',
@@ -2192,6 +2999,10 @@ bot.command('login', async (ctx) => {
 
 bot.command('signup', async (ctx) => {
     await ctx.scene.enter('PHONE_LOGIN_WIZARD');
+});
+
+bot.command('warmup_signup', async (ctx) => {
+    await ctx.scene.enter('PHONE_LOGIN_WIZARD', { deferFod: true });
 });
 
 bot.hears(['📱 Phone Login', 'Phone Login'], async (ctx) => {
@@ -2243,7 +3054,166 @@ bot.hears('🛒 Order', async (ctx) => {
 });
 
 bot.hears('➕ Add JSON', async (ctx) => {
-    await ctx.reply('📋 <b>Paste Session JSON or cURL:</b>\n\nPaste the exported session JSON or cURL command of the new Meesho account here:', HTML);
+    await ctx.reply('📋 <b>Paste Session JSON or cURL:</b>\n\nPaste or upload the `.json` session file here (device + Shield attached automatically; FOD preserved for Order #2):', HTML);
+});
+
+async function runCheapestPincodeLookup(ctx: any, productInput: string, extraPins: string[] = []): Promise<void> {
+    const isXoUnexpired = (xo?: string): boolean => {
+        const jwt = unpackXo(xo || '')?.jwt;
+        if (!jwt) return false;
+        try {
+            const payload = JSON.parse(Buffer.from(jwt.split('.')[1] || '', 'base64').toString('utf8'));
+            return !payload.exp || (payload.exp * 1000 > Date.now() + 60_000);
+        } catch {
+            return false;
+        }
+    };
+
+    const allUserAccs = await getAllAccounts(ctx.from?.id);
+    const allGlobalAccs = allUserAccs.length > 0 ? allUserAccs : await getAllAccounts();
+    let acc = await getActiveAccount(ctx.from?.id) || allGlobalAccs[0] || null;
+    if (!acc || (!acc.xo && !acc.ox)) {
+        await ctx.reply('❌ No account found in bot. Import a JSON (<b>➕ Add JSON</b>) or <code>/login</code> first to check live Meesho prices.', HTML);
+        return;
+    }
+
+    const extraHubs: PincodeHub[] = extraPins.map(pin => ({
+        city: `PIN ${pin}`,
+        state: 'Custom',
+        pin,
+        lat: '26.8467',
+        long: '80.9462'
+    }));
+
+    const statusMsg = await ctx.reply(
+        `🔍 <b>Scanning 135+ Indian pincodes &amp; local sub-hubs...</b>\n📦 Input: <code>${H(productInput)}</code>`,
+        HTML
+    );
+    const editStatus = async (html: string, extra?: any) => {
+        try {
+            await ctx.telegram.editMessageText(ctx.chat!.id, statusMsg.message_id, undefined, html, { ...HTML, ...(extra || {}) });
+        } catch {
+            await ctx.reply(html, { ...HTML, ...(extra || {}) });
+        }
+    };
+
+    try {
+        await ensureDeviceEnvironment(acc);
+        const livePool = allGlobalAccs.filter((a: any) => a.xo && isXoUnexpired(a.xo)).slice(0, 8);
+        if (livePool.length === 0) livePool.push(acc);
+
+        const buildPool = () => livePool.map((a: any) => (pin: string, city: string) => buildHeaders(a, pin, city, null));
+
+        let report;
+        try {
+            report = await findCheapestPincodes(productInput, buildPool(), extraHubs);
+        } catch (err: any) {
+            if (err?.response?.status === 401 && acc.ox) {
+                const refreshed = await refreshXo(acc);
+                if (refreshed) {
+                    report = await findCheapestPincodes(
+                        productInput,
+                        (pin, city) => buildHeaders(acc, pin, city, null),
+                        extraHubs
+                    );
+                } else {
+                    throw err;
+                }
+            } else {
+                throw err;
+            }
+        }
+
+        if (!report.cheapest.length) {
+            await editStatus(`⚠️ No serviceable pincode prices returned for <code>${H(productInput)}</code>.`);
+            return;
+        }
+
+        const top = report.cheapest.slice(0, 10);
+        const best = top[0]!;
+        const maxQ = report.mostExpensive;
+        const maxSavings = maxQ && maxQ.prepaidPrice > best.prepaidPrice
+            ? maxQ.prepaidPrice - best.prepaidPrice
+            : 0;
+        const hasAnyFod = report.cheapest.some(q => q.fodDiscount > 0);
+        const fodNote = hasAnyFod
+            ? `\n🎁 <i>Prices shown are base regional prices (before FOD — extra First Order Discount applies on eligible accounts).</i>`
+            : '';
+
+        const lines = top.map((q, idx) => {
+            const rank = idx === 0 ? '🥇' : idx === 1 ? '🥈' : idx === 2 ? '🥉' : `${idx + 1}.`;
+            const shipTag = q.shipping > 0 ? ` · 🚚 ₹${q.shipping} ship` : '';
+            const zonalTag = q.zonalDiscount > 0 ? ` · Zonal -₹${q.zonalDiscount}` : '';
+            const etaTag = q.deliveryDate ? ` · 📅 ${H(q.deliveryDate)}` : '';
+            return (
+                `${rank} <b>${H(q.city)}</b> (${H(q.state)}) — <code>${q.pin}</code>\n` +
+                `    💳 UPI: <b>₹${q.prepaidPrice}</b> | 💵 COD: <b>₹${q.codPrice}</b>${shipTag}${zonalTag}${etaTag}`
+            );
+        }).join('\n');
+
+        const msg =
+            `📍 <b>Cheapest Pincodes Found!</b>\n\n` +
+            `📦 <b>${H(report.productTitle)}</b> (ID: <code>${report.productId}</code>)` +
+            (report.mrp ? ` · MRP <s>₹${report.mrp}</s>` : '') + `\n` +
+            `🔎 Scanned ${report.totalChecked} Indian hubs (${report.serviceableCount} serviceable)\n\n` +
+            `${lines}` +
+            (maxSavings > 0 && maxQ
+                ? `\n\n💰 <b>Max Savings:</b> ₹${maxSavings} cheaper in <b>${H(best.city)} (${best.pin})</b> than ${H(maxQ.city)} (${maxQ.pin}: ₹${maxQ.prepaidPrice})`
+                : '') +
+            fodNote;
+
+        await editStatus(msg, {
+            reply_markup: {
+                inline_keyboard: [
+                    [{ text: '🔄 Scan Another Product', callback_data: 'start_cheapest_pin' }]
+                ]
+            }
+        });
+    } catch (e: any) {
+        await editStatus(`❌ <b>Cheapest Pin Scan Failed:</b> ${H(e.message || 'Unknown error')}`);
+    }
+}
+
+bot.command(['cheapest', 'pin'], async (ctx) => {
+    const parts = (ctx.message?.text || '').trim().split(/\s+/).slice(1);
+    const productInput = parts[0];
+    if (!productInput) {
+        await ctx.scene.enter('CHEAPEST_PIN_WIZARD');
+        return;
+    }
+    const extraPins = parts.slice(1).filter(p => /^\d{6}$/.test(p));
+    await runCheapestPincodeLookup(ctx, productInput, extraPins);
+});
+
+bot.hears(['📍 Cheapest Pin', 'Cheapest Pin'], async (ctx) => {
+    await ctx.scene.enter('CHEAPEST_PIN_WIZARD');
+});
+
+bot.action('start_cheapest_pin', async (ctx) => {
+    await ctx.answerCbQuery();
+    await ctx.scene.enter('CHEAPEST_PIN_WIZARD');
+});
+
+bot.command('warmup', async (ctx) => {
+    const rawText = (ctx.message?.text || '').trim();
+    const parts = rawText.split(/\s+/).slice(1);
+    const forceCod = parts[0]?.toLowerCase() === 'force';
+    const customProduct = (forceCod ? parts[1] : parts[0]) || undefined;
+    const acc = await getActiveAccount(ctx.from?.id);
+    if (!acc) {
+        await ctx.reply('❌ No active account selected. Import a JSON or use /accounts first.', HTML);
+        return;
+    }
+    await runCodWarmupOrder(ctx, acc, customProduct, forceCod);
+});
+
+bot.hears(['🔥 Warmup COD', 'Warmup COD'], async (ctx) => {
+    const acc = await getActiveAccount(ctx.from?.id);
+    if (!acc) {
+        await ctx.reply('❌ No active account selected. Import a JSON or use /accounts first.', HTML);
+        return;
+    }
+    await runCodWarmupOrder(ctx, acc);
 });
 
 bot.hears('📦 My Orders', async (ctx) => {
@@ -2362,6 +3332,119 @@ bot.action(/^export_acc:(\d+)$/, async (ctx) => {
     }
 });
 
+bot.action(/^warmup_cod:(\d+)$/, async (ctx) => {
+    const uid = Number(ctx.match[1]);
+    await ctx.answerCbQuery('Starting non-FOD COD warmup...');
+    const acc = await findAccount(uid, ctx.from?.id);
+    if (!acc) {
+        await ctx.reply('❌ Account not found.', HTML);
+        return;
+    }
+    await switchActiveAccount(uid, ctx.from?.id);
+    await runCodWarmupOrder(ctx, acc);
+});
+
+bot.action(/^warmup_force:(\d+):([a-zA-Z0-9_-]+)$/, async (ctx) => {
+    const uid = Number(ctx.match[1]);
+    const prodId = String(ctx.match[2] || '539322581');
+    await ctx.answerCbQuery('Placing forced COD warmup...');
+    const acc = await findAccount(uid, ctx.from?.id);
+    if (!acc) {
+        await ctx.reply('❌ Account not found.', HTML);
+        return;
+    }
+    await runCodWarmupOrder(ctx, acc, prodId, true);
+});
+
+bot.action(/^check_warmup:(\d+):([a-zA-Z0-9_-]+)$/, async (ctx) => {
+    const uid = Number(ctx.match[1]);
+    const orderNum = String(ctx.match[2] || '');
+    await ctx.answerCbQuery('Checking warmup order on Meesho...');
+    const acc = await findAccount(uid, ctx.from?.id);
+    if (!acc) {
+        await ctx.reply('❌ Account not found.', HTML);
+        return;
+    }
+    try {
+        let h = buildHeaders(acc);
+        let res: any;
+        try {
+            res = await axios.post(
+                'https://prod.meeshoapi.com/api/3.0/user/orders',
+                { limit: 10, cursor: null, query: null, filters: { sub_order_status: [0], sub_order_created: null }, user_id: Number(acc.user_id || acc.userId) },
+                { headers: h, timeout: 8000 }
+            );
+        } catch (err: any) {
+            if (err.response?.status === 401 && acc.ox) {
+                const refreshed = await refreshXo(acc);
+                if (refreshed) {
+                    h = buildHeaders(acc);
+                    res = await axios.post(
+                        'https://prod.meeshoapi.com/api/3.0/user/orders',
+                        { limit: 10, cursor: null, query: null, filters: { sub_order_status: [0], sub_order_created: null }, user_id: Number(acc.user_id || acc.userId) },
+                        { headers: h, timeout: 8000 }
+                    );
+                } else {
+                    throw err;
+                }
+            } else {
+                throw err;
+            }
+        }
+        const list = Array.isArray(res.data?.sub_order_list) ? res.data.sub_order_list : [];
+        const match = list.find((o: any) => String(o.order_num) === orderNum) || list[0];
+        const statusTitle = match?.status?.title?.text || match?.sub_order_status || 'Unknown';
+        const subText = match?.status?.sub_title?.text || '';
+        const isCancelled = /cancel/i.test(String(statusTitle)) || /cancel/i.test(String(match?.sub_order_status || ''));
+        const liveFod = await checkLiveFodPromo(h);
+
+        if (isCancelled || liveFod.active) {
+            if (isCancelled) updateOrderStatus(orderNum, 'WARMUP_CANCELLED_READY');
+            const fodLine = liveFod.active
+                ? `🎁 <b>Live FOD:</b> ✅ Active (${H(liveFod.text)}) — ready for Order #2 immediately!`
+                : `🎉 Account is now ready for Order #2 with First Order Discount!`;
+            await ctx.reply(
+                `${isCancelled ? '✅' : '🎁'} <b>Warmup Order #${H(orderNum)}</b>\n` +
+                `📊 <b>Status:</b> ${H(statusTitle)}${subText ? ` (${H(subText)})` : ''}\n` +
+                `${fodLine}`,
+                {
+                    ...HTML,
+                    reply_markup: {
+                        inline_keyboard: [
+                            [{ text: '🎁 Activate FOD & Export JSON', callback_data: `activate_fod_export:${uid}` }],
+                            [{ text: '🛒 Place Order #2 (FOD UPI)', callback_data: `sel_acc:${uid}` }]
+                        ]
+                    }
+                }
+            );
+        } else {
+            await ctx.reply(
+                `⏳ <b>Warmup Order #${H(orderNum)} Status:</b> ${H(statusTitle)}${subText ? ` — ${H(subText)}` : ''}\n\n` +
+                `FOD was not detected on probe product yet. Wait or try <b>🎁 Activate FOD &amp; Export JSON</b>.`,
+                HTML
+            );
+        }
+    } catch (e: any) {
+        await ctx.reply(`⚠️ Could not check warmup order: ${H(e.message || 'Unknown error')}`, HTML);
+    }
+});
+
+bot.action(/^activate_fod_export:(\d+)$/, async (ctx) => {
+    const uid = Number(ctx.match[1]);
+    await ctx.answerCbQuery('Activating FOD & exporting session...');
+    const acc = await findAccount(uid, ctx.from?.id);
+    if (!acc) {
+        await ctx.reply('❌ Account not found.', HTML);
+        return;
+    }
+    await ensureDeviceEnvironment(acc);
+    const { offerText, maxVal } = await activateFodForAccount(acc);
+    await saveAccount(acc, ctx.from?.id);
+    const phoneClean = String(acc.phone || acc.mobile || acc.userId).replace(/^\++/, '');
+    const label = offerText ? `Warmup Ready · ${offerText} (Max ₹${maxVal})` : `Warmup Ready · Account +${phoneClean}`;
+    await sendExportedSession(ctx, acc, label);
+});
+
 bot.action(/^export_order_session:([a-zA-Z0-9_-]+)$/, async (ctx) => {
     const oNum = ctx.match[1];
     await ctx.answerCbQuery('Preparing session...');
@@ -2385,6 +3468,666 @@ bot.action(/^export_order_session:([a-zA-Z0-9_-]+)$/, async (ctx) => {
     }
 });
 
+/**
+ * Ensures any account object has a complete, consistent Android device identity and
+ * registered Shield session, preserving any fields already present.
+ */
+async function ensureDeviceEnvironment(acc: any): Promise<any> {
+    const unpacked = acc.xo ? unpackXo(acc.xo) : null;
+    const uid = Number(acc.user_id || acc.userId || unpacked?.userId || 0);
+    if (uid) {
+        acc.user_id = uid;
+        acc.userId = uid;
+    }
+
+    const existingId = (acc.identity && typeof acc.identity === 'object') ? acc.identity : {};
+    const dev = generateDeviceSession();
+    // Preserve any existing fields (gaid, model, etc.) while filling ALL missing device fields,
+    // and keep instance_id strictly anchored to the xo JWT claim when present.
+    const instId = unpacked?.instanceId || existingId.instance_id || acc.instance_id || acc.instanceId || dev.instanceId;
+    const gaid = existingId.gaid || acc.gaid || dev.gaid;
+    const appSessId = existingId.app_session_id || acc.app_session_id || acc.appSessionId || dev.appSessionId;
+
+    acc.identity = {
+        ...dev.identity,
+        ...existingId,
+        instance_id: instId,
+        gaid,
+        app_session_id: appSessId
+    };
+    acc.instance_id = instId;
+    acc.instanceId = instId;
+    acc.gaid = gaid;
+    acc.app_session_id = appSessId;
+    acc.appSessionId = appSessId;
+
+    let shieldId = acc.shield_session_id || acc.shieldSessionId || acc.identity?.shield_session_id || '';
+    if (!shieldId) {
+        shieldId = await generateShieldSession(acc.identity);
+        if (shieldId && uid) {
+            await sendShieldAttributes(shieldId, 'Login', uid, acc.identity).catch(() => false);
+        }
+    }
+    if (shieldId) {
+        acc.shield_session_id = shieldId;
+        acc.shieldSessionId = shieldId;
+        acc.identity.shield_session_id = shieldId;
+    }
+
+    return acc;
+}
+
+/**
+ * Calls POST /api/1.0/fod-personalisation (okhttp/4.9.0) to activate/fetch FOD for an account.
+ */
+async function activateFodForAccount(acc: any): Promise<{ offerText?: string; maxVal?: number }> {
+    const uid = Number(acc.user_id || acc.userId || 0);
+    if (!acc?.xo || !uid) return {};
+    try {
+        const h = buildHeaders(acc);
+        const fodRes = await axios.post('https://prod.meeshoapi.com/api/1.0/fod-personalisation', {
+            offer_bucket: '',
+            from_language_modal: false,
+            installer_package: 'com.android.vending',
+            user_id: uid
+        }, { headers: { ...h, 'user-agent': 'okhttp/4.9.0' }, timeout: 6000 });
+        const offer = fodRes.data?.surgical_first_order_discount_v3?.offer;
+        if (offer?.offer_text) {
+            const maxVal = Number(offer.max_offer_value || 75);
+            acc.bound_offer = { text: offer.offer_text, max_value: maxVal };
+            acc.bucket_text = `${offer.offer_text} (Max ₹${maxVal} OFF)`;
+            return { offerText: offer.offer_text, maxVal };
+        }
+    } catch { }
+    return {};
+}
+
+/**
+ * Checks a Meesho cart/paymentinfo/preorder payload for First Order Discount (CART_DISCOUNT).
+ */
+function extractFirstOrderDiscount(data: any): { hasFod: boolean; amount: number; label: string } {
+    const breakups = [
+        ...(Array.isArray(data?.price_break_up) ? data.price_break_up : []),
+        ...(Array.isArray(data?.result?.price_break_up) ? data.result.price_break_up : [])
+    ];
+    for (const block of breakups) {
+        const details = Array.isArray(block?.details) ? block.details : [block];
+        for (const item of details) {
+            const t = String(item?.type || '').toUpperCase();
+            const dn = String(item?.display_name || '');
+            if (t === 'CART_DISCOUNT' || /first\s*order/i.test(dn)) {
+                return {
+                    hasFod: true,
+                    amount: Math.abs(Number(item?.value || 0)),
+                    label: dn || 'First Order Discount'
+                };
+            }
+        }
+    }
+    return { hasFod: false, amount: 0, label: '' };
+}
+
+const WARMUP_DUMMY_ADDRESSES = [
+    { city: 'Mumbai', state: 'Maharashtra', pin: '400074', line1: 'Sector 4, Kurla East', line2: 'Near Station Road' },
+    { city: 'Pune', state: 'Maharashtra', pin: '411014', line1: 'Flat 12, Viman Nagar', line2: 'Near Datta Mandir' },
+    { city: 'Ahmedabad', state: 'Gujarat', pin: '380015', line1: 'B-24, Satellite Road', line2: 'Near Jodhpur Cross' },
+    { city: 'Jaipur', state: 'Rajasthan', pin: '302019', line1: 'Plot 18, Shyam Nagar', line2: 'Near Metro Pillar 42' },
+    { city: 'Surat', state: 'Gujarat', pin: '395007', line1: '204, Vesu Canal Road', line2: 'Near Someshwar Enclave' }
+];
+
+function buildDummyWarmupAddress(): { name: string; mobile: string; city: string; state: string; pin: string; line1: string; line2: string } {
+    const tpl = WARMUP_DUMMY_ADDRESSES[Math.floor(Math.random() * WARMUP_DUMMY_ADDRESSES.length)] ?? WARMUP_DUMMY_ADDRESSES[0]!;
+    const firstNames = ['Rahul', 'Suresh', 'Amit', 'Vikas', 'Rohan', 'Deepak', 'Karan', 'Manish'];
+    const lastNames = ['Sharma', 'Patel', 'Verma', 'Gupta', 'Yadav', 'Joshi', 'Mehta', 'Nair'];
+    const name = `${firstNames[Math.floor(Math.random() * firstNames.length)]} ${lastNames[Math.floor(Math.random() * lastNames.length)]}`;
+    const mobile = `${['6', '7', '8', '9'][Math.floor(Math.random() * 4)]}${Math.floor(100000000 + Math.random() * 899999999)}`;
+    return { name, mobile, ...tpl };
+}
+
+/**
+ * Checks whether First Order Discount is currently active on an account via 3.0/product/dynamic (android).
+ */
+async function checkLiveFodPromo(headers: Record<string, string>): Promise<{ active: boolean; amount: number; text: string }> {
+    try {
+        const res = await axios.get(
+            'https://prod.meeshoapi.com/api/3.0/product/dynamic?id=359489349&context=main&origin=main',
+            {
+                headers: { ...headers, 'app-client-id': 'android', 'x-wishlist-aggregation-required': 'false' },
+                timeout: 7000
+            }
+        );
+        const offers = res.data?.product?.suppliers?.[0]?.promo_offers;
+        if (Array.isArray(offers)) {
+            const fod = offers.find((o: any) => o.type === 'CART_VALUE' || /first order/i.test(String(o.name || o.discount_text || '')));
+            if (fod) {
+                return {
+                    active: true,
+                    amount: Number(fod.amount || 0),
+                    text: String(fod.discount_text || fod.name || `₹${fod.amount || ''} OFF`)
+                };
+            }
+        }
+    } catch { }
+    return { active: false, amount: 0, text: '' };
+}
+
+/**
+ * Places dummy Order #1 via app-client-id: 'web' starting after 1.0/cart/add (which requires 'android'),
+ * suppressing First Order Discount even on already-FOD-primed accounts so Order #2 keeps full FOD.
+ */
+async function placeWebCodWarmupOrder(
+    acc: any,
+    headers: Record<string, string>,
+    activeShieldId: string,
+    opts: {
+        customProductInput?: string | undefined;
+        forceCod?: boolean;
+        telegramUserId?: number | undefined;
+        onStatus?: (msg: string) => Promise<void>;
+    } = {}
+): Promise<{
+    placed: boolean;
+    blockedByFod?: boolean;
+    orderNum?: string;
+    codTotal: number;
+    prodDetails: any;
+    dummyAddr: { name: string; mobile: string; city: string; state: string; pin: string; line1: string; line2: string };
+    addrId?: number;
+    detectedFod: { hasFod: boolean; label: string; amount: number };
+    liveFod: { active: boolean; amount: number; text: string };
+}> {
+    const dummyAddr = buildDummyWarmupAddress();
+    const prodCandidates = opts.customProductInput ? [opts.customProductInput] : ['203299328', '359489349', '539322581', '498232781', '457088730'];
+    let prodDetails: any = null;
+    for (const cand of prodCandidates) {
+        try {
+            const det = await resolveProduct(cand, headers);
+            if (det?.productId && det?.supplierId) {
+                prodDetails = det;
+                break;
+            }
+        } catch { }
+    }
+    if (!prodDetails) {
+        throw new Error('Could not resolve a valid product for COD warmup.');
+    }
+
+    if (opts.onStatus) {
+        await opts.onStatus(`📦 Product: ${H(prodDetails.productTitle)}\n📍 Adding dummy COD address...`);
+    }
+
+    // Create dummy COD address (android headers)
+    const addrRes = await axios.post(
+        'https://prod.meeshoapi.com/api/2.0/addresses?context=cart&cart_identifier=buy_now',
+        {
+            alternative_mobile: null,
+            pin: dummyAddr.pin,
+            address_type: 'Home',
+            city: dummyAddr.city,
+            name: dummyAddr.name,
+            address_line_1: dummyAddr.line1,
+            address_line_2: dummyAddr.line2,
+            mobile: dummyAddr.mobile,
+            state: dummyAddr.state,
+            id: 0,
+            landmark: '',
+            country_id: 1,
+            user_id: Number(acc.user_id)
+        },
+        { headers, timeout: 8000 }
+    );
+    const addrId = addrRes.data?.id || addrRes.data?.address?.id || addrRes.data?.data?.id;
+    if (!addrId) throw new Error('Dummy COD address creation returned no ID');
+
+    // Add to cart MUST use app-client-id: 'android' (sending 'web' to cart/add causes 401)
+    let cartSession = '';
+    for (const pType of ['basic_return_price', 'premium_return_price', 'all_return_price', null]) {
+        const cartPayload: any = {
+            context: 'pdp',
+            identifier: 'buy_now',
+            cart_session: null,
+            replaceable: false,
+            items: [{
+                identifier: 'buy_now',
+                product_id: Number(prodDetails.productId),
+                supplier_id: Number(prodDetails.supplierId),
+                variation_id: Number(prodDetails.variationId || 167),
+                variation: prodDetails.variation || 'Free Size',
+                quantity: 1,
+                selected_price_type_id: pType,
+                client_metadata: null
+            }],
+            address_id: null,
+            user_id: Number(acc.user_id)
+        };
+        if (!pType) delete cartPayload.items[0].selected_price_type_id;
+        try {
+            const cRes = await axios.post('https://prod.meeshoapi.com/api/1.0/cart/add', cartPayload, { headers, timeout: 8000 });
+            const cs = cRes.data?.cart_session || cRes.data?.data?.cart_session;
+            if (cRes.data?.success !== false && cs) {
+                cartSession = cs;
+                break;
+            }
+        } catch { }
+    }
+    if (!cartSession) throw new Error('Warmup cart/add failed for product ' + prodDetails.productId);
+
+    await humanDelay(1000, 1600);
+
+    // Switch to 'app-client-id': 'web' for review, location, paymentinfo, preorders & order to bypass FOD
+    const webHeaders: Record<string, string> = { ...headers, 'app-client-id': 'web' };
+
+    const revRes = await axios.post('https://prod.meeshoapi.com/api/9.0/cart', {
+        context: 'review',
+        identifier: 'buy_now',
+        cart_session: '',
+        dest_pin: null,
+        address_id: null,
+        customerAmount: null,
+        payment_modes: null,
+        replaceable: null,
+        item: null,
+        payment_instrument: null,
+        bank_offers: null,
+        filter_products: true,
+        is_self_pickup: null,
+        self_pickup_address: null,
+        is_emi: null,
+        user_id: Number(acc.user_id)
+    }, { headers: webHeaders, timeout: 8000 });
+    if (revRes.data?.cart_session || revRes.data?.result?.cart_session) {
+        cartSession = revRes.data.cart_session || revRes.data.result.cart_session;
+    }
+    const revFod = extractFirstOrderDiscount(revRes.data);
+
+    await axios.post('https://prod.meeshoapi.com/api/1.0/cart/location', {
+        context: 'address_bottom_sheet_summary',
+        identifier: 'buy_now',
+        cart_session: '',
+        dest_pin: dummyAddr.pin,
+        address_id: Number(addrId),
+        customerAmount: null, payment_modes: null, replaceable: null, item: null,
+        payment_instrument: null, bank_offers: null, filter_products: null,
+        is_self_pickup: null, self_pickup_address: null, is_emi: null,
+        user_id: Number(acc.user_id)
+    }, { headers: webHeaders, timeout: 8000 }).catch(() => { });
+
+    await humanDelay(500, 900);
+
+    const locRes = await axios.post('https://prod.meeshoapi.com/api/1.0/cart/location', {
+        context: 'review',
+        identifier: 'buy_now',
+        cart_session: cartSession,
+        dest_pin: dummyAddr.pin,
+        address_id: Number(addrId),
+        customerAmount: null, payment_modes: null, replaceable: null, item: null,
+        payment_instrument: null, bank_offers: null, filter_products: null,
+        is_self_pickup: null, self_pickup_address: null, is_emi: null,
+        user_id: Number(acc.user_id)
+    }, { headers: webHeaders, timeout: 8000 });
+    if (locRes.data?.cart_session || locRes.data?.result?.cart_session) {
+        cartSession = locRes.data.cart_session || locRes.data.result.cart_session;
+    }
+
+    const codHeaders: Record<string, string> = {
+        ...buildHeaders(acc, dummyAddr.pin, dummyAddr.city, Number(addrId)),
+        ...(activeShieldId ? { 'shield-session-id': activeShieldId } : {}),
+        'app-client-id': 'web'
+    };
+
+    const codPiRes = await axios.post('https://prod.meeshoapi.com/api/1.0/cart/paymentinfo', {
+        context: 'payment_summary',
+        identifier: 'buy_now',
+        cart_session: cartSession,
+        dest_pin: null,
+        address_id: null,
+        customerAmount: null,
+        payment_modes: ['cod'],
+        replaceable: false,
+        item: null,
+        payment_instrument: null,
+        bank_offers: null,
+        filter_products: null,
+        is_self_pickup: null,
+        self_pickup_address: null,
+        is_emi: null,
+        user_id: Number(acc.user_id)
+    }, { headers: codHeaders, timeout: 8000 });
+    if (codPiRes.data?.cart_session || codPiRes.data?.result?.cart_session) {
+        cartSession = codPiRes.data.cart_session || codPiRes.data.result.cart_session;
+    }
+
+    const piFod = extractFirstOrderDiscount(codPiRes.data);
+    const codTotal = Number(
+        codPiRes.data?.result?.effective_total ||
+        codPiRes.data?.result?.total ||
+        revRes.data?.result?.effective_total ||
+        prodDetails.price || 150
+    );
+    const detectedFod = piFod.hasFod ? piFod : revFod;
+
+    if (detectedFod.hasFod && !opts.forceCod) {
+        return {
+            placed: false,
+            blockedByFod: true,
+            codTotal,
+            prodDetails,
+            dummyAddr,
+            addrId: Number(addrId),
+            detectedFod,
+            liveFod: { active: true, amount: detectedFod.amount, text: detectedFod.label }
+        };
+    }
+
+    if (activeShieldId) {
+        await sendShieldAttributes(activeShieldId, 'PLACE_ORDER', acc.user_id, acc.identity);
+    }
+    await humanDelay(1000, 1800);
+
+    const codPreRes = await axios.post('https://prod.meeshoapi.com/api/4.0/preorders', {
+        payment_method_type: 'COD',
+        identifier: 'buy_now',
+        payment_aggregator: null,
+        is_selling_to_customer: false,
+        cart_session: cartSession,
+        vpa: null,
+        address_id: Number(addrId),
+        direct_wallet_token: null,
+        customer_amount: codTotal,
+        upi_package_name: null,
+        payment_flow_type: null,
+        sender_id: -1,
+        card_token: null,
+        payment_provider: null,
+        processor_id: null,
+        payment_method: 'COD',
+        enable_price_unbundling: true,
+        user_id: Number(acc.user_id)
+    }, { headers: codHeaders, timeout: 10000 });
+
+    if (codPreRes.data?.success === false) {
+        const err = codPreRes.data?.error || {};
+        throw new Error(`COD Preorder Error: ${err.title || ''} ${err.message || JSON.stringify(err)}`);
+    }
+
+    const orderNum = String(codPreRes.data?.order_num || codPreRes.data?.data?.order_num || '');
+    if (!orderNum) throw new Error('No order_num returned from COD preorders');
+
+    if (activeShieldId) {
+        await generateShieldSession(acc.identity, activeShieldId, 'PLACE_ORDER');
+        await sendShieldAttributes(activeShieldId, 'PLACE_ORDER', acc.user_id, acc.identity);
+    }
+
+    const cronetHeaders = { ...codHeaders, 'user-agent': 'Cronet', 'priority': 'u=1, i' };
+    await axios.post('https://prod.meeshoapi.com/api/3.0/order', {
+        pre_order_id: -1,
+        is_selling_to_customer: false,
+        order_num: orderNum,
+        retry_in_sec: 0,
+        cart_session: cartSession,
+        user_id: Number(acc.user_id)
+    }, { headers: cronetHeaders, timeout: 10000 }).catch(() => { });
+
+    Promise.allSettled([
+        axios.get('https://prod.meeshoapi.com/api/1.0/cart/minview', { headers: cronetHeaders, timeout: 5000 }),
+        axios.post('https://prod.meeshoapi.com/api/3.0/user/orders',
+            { limit: 10, cursor: null, query: null, filters: { sub_order_status: [0], sub_order_created: null }, user_id: Number(acc.user_id) },
+            { headers: cronetHeaders, timeout: 5000 }
+        )
+    ]).catch(() => { });
+
+    saveOrder({
+        orderNum,
+        subOrderNum: `${orderNum}_1`,
+        juspayOrderId: '',
+        amount: codTotal,
+        productId: prodDetails.productId,
+        productTitle: prodDetails.productTitle,
+        addressId: addrId,
+        recipientName: dummyAddr.name,
+        phone: dummyAddr.mobile,
+        date: new Date().toISOString(),
+        telegramUserId: opts.telegramUserId,
+        status: 'WARMUP_COD_PLACED',
+        accountPhone: acc.phone || acc.mobile || '',
+        accountUserId: acc.user_id,
+        cartSession,
+        preOrderId: -1
+    });
+
+    const liveFod = await checkLiveFodPromo(headers);
+    return {
+        placed: true,
+        orderNum,
+        codTotal,
+        prodDetails,
+        dummyAddr,
+        addrId: Number(addrId),
+        detectedFod,
+        liveFod
+    };
+}
+
+/**
+ * Places a 1st dummy COD order WITHOUT First Order Discount via Web Client bypass,
+ * preserving FOD immediately for Order #2 without waiting for cancellation.
+ */
+async function runCodWarmupOrder(
+    ctx: any,
+    acc: any,
+    customProductInput?: string,
+    forceCod = false
+): Promise<void> {
+    if (!acc || (!acc.xo && !acc.ox)) {
+        await ctx.reply('❌ Account has no valid session token.', HTML);
+        return;
+    }
+
+    acc.user_id = Number(acc.user_id || acc.userId);
+    acc.userId = acc.user_id;
+    const accMasked = String(acc.phone || acc.mobile || acc.user_id).replace(/^\++/, '').slice(-6);
+
+    const statusMsg = await ctx.reply(
+        `🔥 <b>Starting Warmup COD Order #1 (No FOD)</b>\n👤 Account · ${H(accMasked)}\n⏳ Preparing device & checking existing orders...`,
+        HTML
+    );
+
+    const updateWarmup = async (line: string) => {
+        try {
+            await ctx.telegram.editMessageText(ctx.chat!.id, statusMsg.message_id, undefined, line, HTML);
+        } catch { }
+    };
+
+    try {
+        await ensureDeviceEnvironment(acc);
+        try { await saveAccount(acc, ctx.from?.id); } catch { }
+
+        let headers = buildHeaders(acc, '302019', 'Jaipur', null);
+        const activeShieldId = acc.shield_session_id || acc.shieldSessionId || headers['shield-session-id'] || '';
+        if (activeShieldId) headers['shield-session-id'] = activeShieldId;
+
+        // 1. Check existing orders first via 3.0/user/orders
+        try {
+            const ordCheck = await axios.post(
+                'https://prod.meeshoapi.com/api/3.0/user/orders',
+                { limit: 10, cursor: null, query: null, filters: { sub_order_status: [0], sub_order_created: null }, user_id: Number(acc.user_id) },
+                { headers, timeout: 8000 }
+            );
+            const existing = Array.isArray(ordCheck.data?.sub_order_list) ? ordCheck.data.sub_order_list : [];
+            if (existing.length > 0 && !forceCod) {
+                const first = existing[0];
+                const existingOrderNum = String(first?.order_num || '');
+                const stText = String(first?.status?.title?.text || first?.sub_order_status || 'Unknown');
+                const isAlreadyCancelled = /cancel/i.test(stText) || /cancel/i.test(String(first?.sub_order_status || ''));
+                const liveFod = await checkLiveFodPromo(headers);
+                await updateWarmup(
+                    `ℹ️ <b>Account · ${H(accMasked)} already has ${existing.length} order(s)</b>\n\n` +
+                    `• Latest: #<code>${H(existingOrderNum)}</code> — <b>${H(stText)}</b>\n` +
+                    (liveFod.active
+                        ? `🎁 <b>Live FOD:</b> ✅ Active (${H(liveFod.text)}) — ready for Order #2 right now!`
+                        : isAlreadyCancelled
+                            ? `✅ Order #1 is cancelled — tap <b>🎁 Activate FOD &amp; Export JSON</b> or <b>🛒 Place Order #2</b>!`
+                            : `⚠️ FOD was not detected on probe product yet. Tap <b>🔄 Check Warmup Status</b> or force a new COD warmup.`)
+                );
+                const actionRows = (isAlreadyCancelled || liveFod.active)
+                    ? [
+                        [{ text: '🛒 Place Order #2 (FOD UPI)', callback_data: `sel_acc:${acc.user_id}` }],
+                        [{ text: '🎁 Activate FOD & Export JSON', callback_data: `activate_fod_export:${acc.user_id}` }],
+                        [{ text: '⚡ Force New COD Warmup Anyway', callback_data: `warmup_force:${acc.user_id}:203299328` }]
+                    ]
+                    : [
+                        [{ text: '🔄 Check Warmup Status', callback_data: `check_warmup:${acc.user_id}:${existingOrderNum}` }],
+                        [{ text: '🎁 Activate FOD & Export JSON', callback_data: `activate_fod_export:${acc.user_id}` }],
+                        [{ text: '⚡ Force New COD Warmup Anyway', callback_data: `warmup_force:${acc.user_id}:203299328` }]
+                    ];
+                await ctx.reply('Choose next action:', {
+                    ...HTML,
+                    reply_markup: { inline_keyboard: actionRows }
+                });
+                return;
+            }
+        } catch (ordErr: any) {
+            if (ordErr.response?.status === 401 && acc.ox) {
+                const refreshed = await refreshXo(acc);
+                if (refreshed) {
+                    headers = buildHeaders(acc, '302019', 'Jaipur', null);
+                    if (activeShieldId) headers['shield-session-id'] = activeShieldId;
+                }
+            }
+        }
+
+        const result = await placeWebCodWarmupOrder(acc, headers, activeShieldId, {
+            customProductInput,
+            forceCod,
+            telegramUserId: ctx.from?.id,
+            onStatus: async (msg) => updateWarmup(`🔥 <b>Warmup COD Order #1</b>\n👤 Account · ${H(accMasked)}\n${msg}`)
+        });
+
+        if (!result.placed) {
+            await updateWarmup(
+                `⚠️ <b>FOD Guard Triggered — Warmup Stopped Before Order!</b>\n\n` +
+                `Meesho still applied <b>${H(result.detectedFod.label)} (-₹${result.detectedFod.amount})</b> to this product (<code>${result.prodDetails.productId}</code>).\n\n` +
+                `• Send <code>/warmup &lt;product_url&gt;</code> to try another product, OR tap below to place COD anyway:`
+            );
+            await ctx.reply('Choose an option:', {
+                ...HTML,
+                reply_markup: {
+                    inline_keyboard: [
+                        [{ text: `⚡ Place COD Anyway (₹${result.codTotal})`, callback_data: `warmup_force:${acc.user_id}:${result.prodDetails.productId}` }],
+                        [{ text: '❌ Cancel', callback_data: 'cancel_acc_select' }]
+                    ]
+                }
+            });
+            return;
+        }
+
+        const fodSummary = result.detectedFod.hasFod
+            ? `⚠️ Forced (${H(result.detectedFod.label)}: -₹${result.detectedFod.amount})`
+            : '✅ Not Applied (Web Client Bypass)';
+        const liveFodSummary = result.liveFod.active
+            ? `✅ Active (${H(result.liveFod.text)}) — Ready Now!`
+            : 'ℹ️ Check with 🎁 Activate FOD or 🔄 Check Status';
+
+        await updateWarmup(
+            `🔥 <b>Warmup COD Order #1 Placed!</b>\n\n` +
+            `🧾 <b>Order:</b> <code>${H(result.orderNum || '')}</code>\n` +
+            `📦 <b>Product:</b> ${H(result.prodDetails.productTitle)}\n` +
+            `💵 <b>Cash COD:</b> ₹${result.codTotal}\n` +
+            `📍 <b>Dummy Addr:</b> ${H(result.dummyAddr.name)}, ${H(result.dummyAddr.city)} ${result.dummyAddr.pin}\n` +
+            `🎁 <b>FOD on Order #1:</b> ${fodSummary}\n` +
+            `🚀 <b>Order #2 FOD Status:</b> ${liveFodSummary}\n\n` +
+            `✅ Tap <b>🛒 Place Order #2 (FOD UPI)</b> immediately — no cancellation wait required!`
+        );
+
+        await ctx.reply('Warmup actions:', {
+            ...HTML,
+            reply_markup: {
+                inline_keyboard: [
+                    [{ text: '🛒 Place Order #2 (FOD UPI)', callback_data: `sel_acc:${acc.user_id}` }],
+                    [{ text: '🎁 Activate FOD & Export JSON', callback_data: `activate_fod_export:${acc.user_id}` }],
+                    [{ text: '🔄 Check Warmup Status', callback_data: `check_warmup:${acc.user_id}:${result.orderNum}` }]
+                ]
+            }
+        });
+    } catch (err: any) {
+        const msg = err.response?.data ? JSON.stringify(err.response.data).slice(0, 600) : err.message;
+        await updateWarmup(`❌ <b>Warmup COD Failed:</b>\n<pre>${H(msg)}</pre>`);
+    }
+}
+
+/**
+ * Hydrates an imported JSON/cURL session (ox refresh + device identity + Shield).
+ * Intentionally defers fod-personalisation so FOD stays un-activated if user runs COD Warmup first.
+ */
+async function hydrateImportedSession(parsed: any): Promise<any> {
+    if (parsed.ox) {
+        await refreshXo(parsed);
+    }
+
+    await ensureDeviceEnvironment(parsed);
+    return parsed;
+}
+
+async function handleSessionImport(ctx: any, rawInput: string): Promise<boolean> {
+    const parsed = parseSessionInput(rawInput);
+    if (!parsed || (!parsed.xo && !parsed.ox && !parsed.user_id && !parsed.userId)) {
+        await ctx.reply('❌ <b>Invalid Session Format:</b> Could not parse account credentials. Please ensure it contains `xo` or `user_id`.', HTML);
+        return false;
+    }
+
+    await ctx.reply('⏳ <i>Hydrating device environment, Shield session & preserving FOD for Order #2...</i>', HTML);
+    await hydrateImportedSession(parsed);
+    const telegramUserId = ctx.from?.id;
+    const saved = await saveAccount(parsed, telegramUserId);
+    const phoneClean = String(saved.phone || saved.mobile || saved.userId).replace(/^\++/, '');
+    const offerText = saved.bucketText || (saved.boundOffer?.text ? `${saved.boundOffer.text} on 1st order` : '');
+    const devLabel = saved.identity?.make && saved.identity?.model ? `${saved.identity.make} ${saved.identity.model}` : 'Android';
+    await ctx.reply(
+        `🎉 <b>Account Imported & Environment Attached!</b>\n\n` +
+        `📱 <b>Phone:</b> <code>+${H(phoneClean)}</code>\n` +
+        `🆔 <b>User ID:</b> <code>${saved.userId}</code>\n` +
+        `📲 <b>Device:</b> ${H(devLabel)}\n` +
+        `🛡️ <b>Shield:</b> ${saved.shieldSessionId ? `<code>${H(String(saved.shieldSessionId).slice(0, 12))}...</code>` : 'Ready'}\n` +
+        `🏷️ <b>Status:</b> ⚪ 0x (FOD Unprimed / Ready)\n` +
+        (offerText ? `🎁 <b>Offer:</b> <b>${H(offerText)}</b>\n\n` : '\n') +
+        `• Tap <b>🔥 Warmup (1st COD No-FOD)</b> to place dummy Order #1 without FOD\n` +
+        `• Or tap <b>🛒 Order Now (FOD)</b> directly`,
+        {
+            ...HTML,
+            reply_markup: {
+                inline_keyboard: [
+                    [{ text: '🔥 Warmup (1st COD No-FOD)', callback_data: `warmup_cod:${saved.userId}` }],
+                    [
+                        { text: '🛒 Order Now (FOD)', callback_data: `sel_acc:${saved.userId}` },
+                        { text: '📤 Export Session', callback_data: `export_acc:${saved.userId}` }
+                    ]
+                ]
+            }
+        }
+    );
+    return true;
+}
+
+// Global .json / .txt document session importer
+bot.on('document', async (ctx, next) => {
+    const doc = ctx.message?.document;
+    const fileName = (doc?.file_name || '').toLowerCase();
+    if (!doc || (!fileName.endsWith('.json') && !fileName.endsWith('.txt') && doc.mime_type !== 'application/json')) {
+        return next();
+    }
+    if (doc.file_size && doc.file_size > 512 * 1024) {
+        await ctx.reply('❌ Session file is too large (max 512 KB).', HTML);
+        return;
+    }
+    try {
+        const link = await ctx.telegram.getFileLink(doc.file_id);
+        const res = await axios.get(link.href, { responseType: 'text', transformResponse: [(d) => d], timeout: 10000 });
+        await handleSessionImport(ctx, String(res.data || ''));
+    } catch (e: any) {
+        await ctx.reply(`❌ Could not read session file: ${H(e.message || 'Unknown error')}`, HTML);
+    }
+});
+
 // Global session listener (allows pasting session JSON anytime without /order)
 bot.on('text', async (ctx, next) => {
     const rawText = ctx.message.text || '';
@@ -2393,34 +4136,9 @@ bot.on('text', async (ctx, next) => {
         .replace(/[“”]/g, '"')
         .trim();
 
-    if (!text.startsWith('/') && (text.startsWith('{') || text.includes('curl') || text.includes('-H \'xo:') || text.includes('"xo"') || text.includes('"user_id"'))) {
-        const parsed = parseSessionInput(text);
-        if (parsed?.xo || parsed?.ox || parsed?.user_id) {
-            await ctx.reply('⏳ <i>Saving and activating account session...</i>', HTML);
-            if (parsed.ox) {
-                await refreshXo(parsed);
-            }
-            const telegramUserId = ctx.from?.id;
-            const saved = await saveAccount(parsed, telegramUserId);
-            const phone = saved.phone || saved.mobile || saved.userId;
-            const offerText = saved.bucketText || (saved.boundOffer?.text ? `${saved.boundOffer.text} on 1st order` : '');
-            await ctx.reply(
-                `🎉 <b>New Account Saved & Activated!</b>\n\n` +
-                `📱 <b>Phone:</b> <code>+${H(phone)}</code>\n` +
-                `🆔 <b>User ID:</b> <code>${saved.userId}</code>\n` +
-                `🏷️ <b>Status:</b> ⚪ 0x (Unused - First Order Discount Ready)\n` +
-                (offerText ? `🎁 <b>First Order Offer:</b> <b>${H(offerText)}</b>\n\n` : '\n') +
-                `Tap <b>🛒 Order</b> below to place an order now!`,
-                {
-                    ...HTML,
-                    ...MAIN_KEYBOARD
-                }
-            );
-            return;
-        } else {
-            await ctx.reply('❌ <b>Invalid Session Format:</b> Could not parse account credentials. Please ensure it contains `xo` or `user_id`.', HTML);
-            return;
-        }
+    if (!text.startsWith('/') && (text.startsWith('{') || text.startsWith('[') || text.includes('curl') || text.includes('-H \'xo:') || text.includes('"xo"') || text.includes('"user_id"'))) {
+        await handleSessionImport(ctx, text);
+        return;
     }
     return next();
 });
@@ -2429,22 +4147,67 @@ bot.action(/^check_payment:(.+)$/, async (ctx) => {
     const orderNum = String((ctx.match as RegExpMatchArray)?.[1] || '');
     if (!orderNum) return;
 
-    const sess = activePayments.get(orderNum);
+    // Try in-memory session first; fall back to pending_payments.json + account lookup
+    let sess = activePayments.get(orderNum);
+    if (!sess) {
+        // Try to reconstruct session from pending_payments.json
+        const pending = loadPendingPayments();
+        const rec = pending.find(p => String(p.orderNum) === orderNum);
+        if (rec) {
+            const accounts = await getAllAccounts(ctx.from?.id);
+            const acc = accounts.find((a: any) => Number(a.user_id || a.userId) === Number(rec.userId));
+            if (acc) {
+                const recHeaders = buildHeaders(acc, rec.pin || '272175', rec.city || 'khalilabad', rec.addressId || null);
+                sess = {
+                    orderNum: rec.orderNum,
+                    transactionId: rec.transactionId,
+                    cartSession: rec.cartSession,
+                    userId: Number(rec.userId),
+                    headers: recHeaders,
+                    customerAmount: rec.customerAmount,
+                    ...(rec.chatId !== undefined ? { chatId: rec.chatId } : {}),
+                    ...(rec.preOrderId !== undefined ? { preOrderId: rec.preOrderId } : {}),
+                    ...(rec.productId !== undefined ? { productId: rec.productId } : {}),
+                    ...(rec.statusMsgId !== undefined ? { statusMsgId: rec.statusMsgId } : {})
+                };
+            }
+        }
+    }
+
     if (!sess) {
         await ctx.answerCbQuery('Session expired or order already confirmed.');
+        await ctx.reply(`ℹ️ <b>Order #${orderNum}</b>: Session expired or already confirmed. Check your Meesho app for order status.`, HTML);
         return;
     }
 
     await ctx.answerCbQuery('Checking payment status with Meesho...');
     try {
-        const statusRes = await axios.get(`https://prod.meeshoapi.com/api/v3/payments/${sess.transactionId}/status?sync=true`, { headers: sess.headers });
-        const pStatus = statusRes.data?.status || statusRes.data?.payment_status || statusRes.data?.result?.status;
+        // Use Meesho's preorder status endpoint (same as background poller)
+        // NOTE: real capture (curls/status.tsx) does NOT include a 'status' field in the request body
+        const statusRes = await axios.post(
+            'https://prod.meeshoapi.com/api/1.0/preorders/payments/status',
+            {
+                pre_order_id: sess.preOrderId ?? -1,
+                is_selling_to_customer: false,
+                order_num: orderNum,
+                retry_in_sec: 5,
+                cart_session: sess.cartSession || '',
+                user_id: Number(sess.userId)
+            },
+            { headers: { ...sess.headers, 'user-agent': 'okhttp/4.9.0' }, timeout: 8000 }
+        );
+        const pStatus = String(
+            statusRes.data?.payment_status ||
+            statusRes.data?.status ||
+            statusRes.data?.result?.status || ''
+        ).toUpperCase();
 
-        if (pStatus === 'SUCCESS' || pStatus === 'COMPLETED' || pStatus === 'CHARGED') {
+        if (pStatus === 'SUCCESS' || pStatus === 'COMPLETED' || pStatus === 'CHARGED' || pStatus === 'PAID' || pStatus === 'ORDERED') {
             await handlePaymentSuccess(orderNum, sess, ctx);
-        } else if (pStatus === 'FAILED') {
+        } else if (pStatus === 'FAILED' || pStatus === 'FAILURE') {
             if (sess.pollInterval) clearInterval(sess.pollInterval);
             activePayments.delete(orderNum);
+            removePendingPayment(orderNum);
             updateOrderStatus(orderNum, 'PAYMENT_FAILED');
             await ctx.reply(`❌ <b>Payment Failed on Meesho</b> for Order #${orderNum}.`, HTML);
         } else {
@@ -2465,6 +4228,101 @@ bot.action(/^cancel_order:(.+)$/, async (ctx) => {
     await cancelMeeshoOrder(ctx, orderNum);
 });
 
-bot.launch().then(() => console.log('🤖 Meesho Bot is up and running!'));
-process.once('SIGINT', () => bot.stop('SIGINT'));
-process.once('SIGTERM', () => bot.stop('SIGTERM'));
+async function recoverPendingPayments() {
+    const pending = loadPendingPayments();
+    if (!pending.length) return;
+    const accounts = await getAllAccounts();
+    for (const rec of pending) {
+        const ageMs = Date.now() - new Date(rec.createdAt).getTime();
+        if (isNaN(ageMs) || ageMs > 30 * 60 * 1000) {
+            removePendingPayment(rec.orderNum);
+            continue;
+        }
+        const acc = accounts.find((a: any) => Number(a.user_id || a.userId) === Number(rec.userId));
+        if (!acc) continue;
+        try {
+            const recHeaders = buildHeaders(acc, rec.pin || '272175', rec.city || 'khalilabad', rec.addressId || null);
+            const statusRes = await axios.post(
+                'https://prod.meeshoapi.com/api/1.0/preorders/payments/status',
+                {
+                    pre_order_id: rec.preOrderId ?? -1,
+                    is_selling_to_customer: false,
+                    order_num: rec.orderNum,
+                    retry_in_sec: 5,
+                    cart_session: rec.cartSession || '',
+                    user_id: Number(rec.userId)
+                },
+                { headers: { ...recHeaders, 'user-agent': 'okhttp/4.9.0' }, timeout: 8000 }
+            );
+            const pStatus = String(
+                statusRes.data?.payment_status ||
+                statusRes.data?.status ||
+                statusRes.data?.result?.status || ''
+            ).toUpperCase();
+            if (pStatus === 'ORDERED' || pStatus === 'SUCCESS' || pStatus === 'COMPLETED' || pStatus === 'CHARGED' || pStatus === 'PAID') {
+                const sess: ActivePaymentSession = {
+                    orderNum: rec.orderNum,
+                    transactionId: rec.transactionId,
+                    cartSession: rec.cartSession,
+                    userId: Number(rec.userId),
+                    headers: recHeaders,
+                    customerAmount: rec.customerAmount,
+                    ...(rec.chatId !== undefined ? { chatId: rec.chatId } : {}),
+                    ...(rec.preOrderId !== undefined ? { preOrderId: rec.preOrderId } : {}),
+                    ...(rec.productId !== undefined ? { productId: rec.productId } : {}),
+                    ...(rec.statusMsgId !== undefined ? { statusMsgId: rec.statusMsgId } : {})
+                };
+                const ctxOrTelegram = {
+                    reply: (msg: string, extra?: any) => rec.chatId
+                        ? bot.telegram.sendMessage(rec.chatId, msg, extra)
+                        : Promise.resolve(),
+                    telegram: bot.telegram,
+                    chat: rec.chatId ? { id: rec.chatId } : undefined
+                };
+                await handlePaymentSuccess(rec.orderNum, sess, ctxOrTelegram);
+            } else if (pStatus === 'FAILED' || pStatus === 'FAILURE') {
+                removePendingPayment(rec.orderNum);
+                updateOrderStatus(rec.orderNum, 'PAYMENT_FAILED');
+            }
+        } catch (e: any) {
+            console.log(`[StartupRecovery] Pending payment ${rec.orderNum} check notice:`, e.message);
+        }
+    }
+}
+
+// Bind HTTP health-check server immediately so Render/Koyeb Web Services detect open PORT
+const PORT = Number(process.env.PORT || 5000);
+const healthServer = http.createServer((req, res) => {
+    if (req.url === '/' || req.url === '/health' || req.url === '/healthz') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, service: 'afridXmeesho', uptime: Math.round(process.uptime()) }));
+        return;
+    }
+    res.writeHead(404);
+    res.end('Not Found');
+});
+healthServer.listen(PORT, '0.0.0.0', () => {
+    console.log(`🌐 Health server listening on 0.0.0.0:${PORT}`);
+});
+
+bot.catch((err: any) => {
+    console.error('⚠️ Telegraf runtime error:', err?.message || err);
+});
+
+bot.launch()
+    .then(() => {
+        console.log('🤖 Meesho Bot is up and running!');
+        recoverPendingPayments().catch(() => { });
+    })
+    .catch((err: any) => {
+        console.error('❌ Telegram bot launch error:', err?.message || err);
+    });
+
+process.once('SIGINT', () => {
+    healthServer.close();
+    bot.stop('SIGINT');
+});
+process.once('SIGTERM', () => {
+    healthServer.close();
+    bot.stop('SIGTERM');
+});
